@@ -1065,6 +1065,15 @@ export function getEveningDeliveryCompletionCopy(now = Date.now()) {
     : "あしたの よる8時ごろ、ねこだよりが とどきます。";
 }
 
+export function getEveningDeliveryReservationResultCopy(
+  dateKey: string,
+  now = Date.now(),
+) {
+  return dateKey === getJstDateKey(now)
+    ? "つぎのねこだよりは、きょうのよる8時ごろです。"
+    : "つぎのねこだよりは、あしたのよる8時ごろです。";
+}
+
 export function isTodaySleepingCounterVisible(countText: string) {
   const numeric = Number.parseInt(countText.replace(/[^\d]/g, ""), 10);
   return Number.isFinite(numeric) && numeric >= EVENING_DELIVERY_VISIBLE_THRESHOLD;

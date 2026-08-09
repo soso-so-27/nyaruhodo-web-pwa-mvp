@@ -1214,6 +1214,17 @@ test.describe("home sleeping exchange flow", () => {
       "data-save-state",
       "saved",
     );
+    await expect(page.getByTestId("exchange-share-status")).toContainText(
+      "つぎのねこだよりは、きょうのよる8時ごろです。",
+    );
+    await page.evaluate(() => {
+      (window as typeof window & { __testNow?: number }).__testNow = Date.parse(
+        "2026-06-10T11:00:05.000Z",
+      );
+    });
+    await expect(page.getByTestId("exchange-share-status")).toContainText(
+      "つぎのねこだよりは、きょうのよる8時ごろです。",
+    );
     await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 

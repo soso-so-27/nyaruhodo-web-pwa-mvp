@@ -391,6 +391,7 @@ export function buildAdminAnalytics(
 ) {
   const issues = classifyAnalyticsIssues(events);
   const unresolvedIncidents = issues.incidents.actionable;
+  const expectedReentrySurge = detectExpectedReentrySurge(issues.expected);
 
   return {
     overview: [
@@ -431,7 +432,10 @@ export function buildAdminAnalytics(
     environment: buildEnvironmentBreakdown(events),
     journeyCases: buildJourneyCases(events),
     retention: buildRetention(events, now),
-    operationalStatus: buildOperationalStatus(unresolvedIncidents, now),
+    operationalStatus: applyExpectedReentrySurge(
+      buildOperationalStatus(unresolvedIncidents, now),
+      expectedReentrySurge,
+    ),
     errorSummary: buildIncidentSummary(unresolvedIncidents),
     issueSummary: {
       recovered: buildIncidentSummary(issues.incidents.recovered),
@@ -1968,6 +1972,55 @@ function buildOperationalStatus(
     freshIncidents: freshIncidents.length,
     spreadIssueCount,
     latestAt,
+  };
+}
+
+const EXPECTED_REENTRY_EVENT_NAME = "onboarding_completed_reentry_blocked";
+const EXPECTED_REENTRY_SURGE_EVENTS = 20;
+const EXPECTED_REENTRY_SURGE_EVENTS_PER_ACTOR = 8;
+
+function detectExpectedReentrySurge(expected: AdminAnalyticsEvent[]) {
+  const reentryEvents = expected.filter(
+    (event) => event.event_name === EXPECTED_REENTRY_EVENT_NAME,
+  );
+  const eventsPerActor = new Map<string, number>();
+
+  for (const event of reentryEvents) {
+    const actorId = getActorId(event) ?? "unknown";
+    eventsPerActor.set(actorId, (eventsPerActor.get(actorId) ?? 0) + 1);
+  }
+
+  const maxEventsPerActor = Math.max(0, ...eventsPerActor.values());
+
+  return {
+    isSurge:
+      reentryEvents.length >= EXPECTED_REENTRY_SURGE_EVENTS ||
+      maxEventsPerActor >= EXPECTED_REENTRY_SURGE_EVENTS_PER_ACTOR,
+    events: reentryEvents.length,
+    actors: eventsPerActor.size,
+    maxEventsPerActor,
+  };
+}
+
+function applyExpectedReentrySurge(
+  status: ReturnType<typeof buildOperationalStatus>,
+  surge: ReturnType<typeof detectExpectedReentrySurge>,
+) {
+  if (!surge.isSurge) {
+    return { ...status, expectedReentrySurge: null };
+  }
+
+  return {
+    ...status,
+    level:
+      status.level === "ok"
+        ? ("watch" as AnalyticsOperationalLevel)
+        : status.level,
+    expectedReentrySurge: {
+      events: surge.events,
+      actors: surge.actors,
+      maxEventsPerActor: surge.maxEventsPerActor,
+    },
   };
 }
 

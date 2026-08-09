@@ -113,7 +113,7 @@ const events = audience === "internal" ? internalEvents : productEvents;
 const summary = buildAdminAnalytics(events, generatedAt);
 const issues = classifyAnalyticsIssues(events);
 const analytics = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   generatedAt: generatedAt.toISOString(),
   period,
   audience,
@@ -124,6 +124,18 @@ const analytics = {
   totalEvents: events.length,
   eventLimitReached,
   diagnosticEventsExcluded: true,
+  fetch: {
+    requestedLimit: EVENT_QUERY_LIMIT,
+    pageSize: SUPABASE_REST_PAGE_SIZE,
+    fetchedRows: readableEvents.length,
+    oldestCreatedAt:
+      readableEvents.length > 0
+        ? readableEvents[readableEvents.length - 1].created_at
+        : null,
+    newestCreatedAt:
+      readableEvents.length > 0 ? readableEvents[0].created_at : null,
+    complete: !eventLimitReached,
+  },
   audienceCounts: {
     productEvents: productEvents.length,
     internalEvents: internalEvents.length,
@@ -186,12 +198,18 @@ async function findAdminUser(client, emails) {
 }
 
 async function readInternalAnonymousIds(client, adminUserId) {
-  const { data, error } = await client
-    .from("app_events")
-    .select("anonymous_id")
-    .eq("user_id", adminUserId)
-    .not("anonymous_id", "is", null)
-    .limit(1000);
+  const { data, error } = await readAnalyticsEventPages({
+    limit: EVENT_QUERY_LIMIT,
+    pageSize: SUPABASE_REST_PAGE_SIZE,
+    fetchPage: ({ from, to }) =>
+      client
+        .from("app_events")
+        .select("anonymous_id")
+        .eq("user_id", adminUserId)
+        .not("anonymous_id", "is", null)
+        .order("created_at", { ascending: false })
+        .range(from, to),
+  });
 
   if (error) {
     fail(`internal identity query failed: ${error.code ?? "unknown"}`);

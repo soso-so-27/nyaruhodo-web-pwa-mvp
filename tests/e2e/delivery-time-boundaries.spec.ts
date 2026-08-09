@@ -3,6 +3,7 @@ import { expect, test } from "@playwright/test";
 import {
   autoOpenExpiredEveningDeliveries,
   buildEveningHomeState,
+  getEveningDeliveryReservationResultCopy,
   getEveningDeliveryTargetDateKey,
   getPendingEveningDeliveryDay,
   getUnresolvedEveningDeliveryChoiceDay,
@@ -699,3 +700,20 @@ function installMemoryWindow() {
     }
   };
 }
+
+test.describe("reservation result copy", () => {
+  test("keeps the confirmed delivery day pinned across 20時", () => {
+    expect(
+      getEveningDeliveryReservationResultCopy(
+        "2026-07-10",
+        Date.parse("2026-07-10T20:00:05+09:00"),
+      ),
+    ).toBe("つぎのねこだよりは、きょうのよる8時ごろです。");
+    expect(
+      getEveningDeliveryReservationResultCopy(
+        "2026-07-11",
+        Date.parse("2026-07-10T19:59:59+09:00"),
+      ),
+    ).toBe("つぎのねこだよりは、あしたのよる8時ごろです。");
+  });
+});

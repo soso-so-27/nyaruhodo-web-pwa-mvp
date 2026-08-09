@@ -702,6 +702,53 @@ test.describe("admin analytics logic", () => {
     });
   });
 
+  test("elevates repeated reentry guards to a watch-level surge", () => {
+    const events = Array.from({ length: 8 }, (_, index) =>
+      event("looping-user", "onboarding_completed_reentry_blocked", index),
+    );
+
+    const issues = classifyAnalyticsIssues(events);
+    const result = buildAdminAnalytics(
+      events,
+      new Date(BASE_TIME + 10 * 60_000),
+    );
+
+    expect(issues.incidents.actionable).toHaveLength(0);
+    expect(result.overview.find((item) => item.key === "needs_attention")).toMatchObject({
+      users: 0,
+      events: 0,
+    });
+    expect(result.operationalStatus).toMatchObject({
+      level: "watch",
+      unresolvedIncidents: 0,
+      expectedReentrySurge: {
+        events: 8,
+        actors: 1,
+        maxEventsPerActor: 8,
+      },
+    });
+  });
+
+  test("keeps scattered reentry guards below the surge threshold", () => {
+    const events = Array.from({ length: 7 }, (_, index) =>
+      event(
+        `returning-${index}`,
+        "onboarding_completed_reentry_blocked",
+        index,
+      ),
+    );
+
+    const result = buildAdminAnalytics(
+      events,
+      new Date(BASE_TIME + 10 * 60_000),
+    );
+
+    expect(result.operationalStatus).toMatchObject({
+      level: "ok",
+      expectedReentrySurge: null,
+    });
+  });
+
   test("uses action only for fresh or spreading unresolved incidents", () => {
     const events = [
       event("actor-a", "onboarding_delivery_blocked", 0, {
