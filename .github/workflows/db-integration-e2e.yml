@@ -85,6 +85,9 @@ jobs:
       - name: Run DB integration E2E
         run: >-
           npx playwright test
+          tests/e2e/read-paged-rows.spec.ts
+          tests/e2e/admin-analytics-logic.spec.ts
+          tests/e2e/admin-analytics-ui.spec.ts
           tests/e2e/analytics-rls.spec.ts
           tests/e2e/app-shell-recovery.spec.ts
           tests/e2e/sleeping-delivery-pool-guards.spec.ts

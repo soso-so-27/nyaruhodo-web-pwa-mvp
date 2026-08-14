@@ -9,13 +9,16 @@ import {
   buildAdminAnalytics,
   buildAnalyticsPeriodRange,
   classifyAnalyticsIssues,
-  isInternalAnalyticsEvent,
+  partitionAnalyticsEventsByAudience,
   readAnalyticsAudience,
   readAnalyticsPeriod,
 } from "../src/lib/analytics/adminAnalytics.ts";
 import {
+  applyInternalIdentityFilters,
+  prepareDescendingKeysetPage,
   readAnalyticsEventPages,
   SUPABASE_REST_PAGE_SIZE,
+  verifyStableTotalCount,
 } from "./lib/read-analytics-event-pages.mjs";
 
 const EVENT_QUERY_LIMIT = 20000;
@@ -91,23 +94,40 @@ const period = readAnalyticsPeriod(requestedPeriod);
 const audience = readAnalyticsAudience(requestedAudience);
 const generatedAt = new Date();
 const range = buildAnalyticsPeriodRange(period, generatedAt);
-const internalAnonymousIds = await readInternalAnonymousIds(
+const {
+  ids: internalAnonymousIds,
+  rowsFetched: internalIdentityRowsFetched,
+  limitReached: internalIdentityLimitReached,
+  totalCount: internalIdentityTotalCount,
+} = await readInternalAnonymousIds(
   supabase,
   adminUser.id,
+  generatedAt,
 );
 const {
   events: readableEvents,
   limitReached: eventLimitReached,
 } = await readEvents(supabase, range);
-const internalEvents = readableEvents.filter((event) =>
-  isInternalAnalyticsEvent(event, {
+const internalIdentityStabilityError = await verifyStableTotalCount({
+  expectedTotalCount: internalIdentityTotalCount,
+  readCount: () =>
+    readInternalIdentityCount(
+      supabase,
+      adminUser.id,
+      generatedAt.toISOString(),
+    ),
+});
+if (internalIdentityStabilityError) {
+  fail(
+    `internal identity consistency check failed: ${internalIdentityStabilityError.code ?? "unknown"}`,
+  );
+}
+const { internalEvents, productEvents } = partitionAnalyticsEventsByAudience(
+  readableEvents,
+  {
     adminUserId: adminUser.id,
     internalAnonymousIds,
-  }),
-);
-const internalEventSet = new Set(internalEvents);
-const productEvents = readableEvents.filter(
-  (event) => !internalEventSet.has(event),
+  },
 );
 const events = audience === "internal" ? internalEvents : productEvents;
 const summary = buildAdminAnalytics(events, generatedAt);
@@ -124,6 +144,21 @@ const analytics = {
   totalEvents: events.length,
   eventLimitReached,
   diagnosticEventsExcluded: true,
+  fetch: {
+    requestedLimit: EVENT_QUERY_LIMIT,
+    pageSize: SUPABASE_REST_PAGE_SIZE,
+    fetchedRows: readableEvents.length,
+    oldestCreatedAt:
+      readableEvents.length > 0
+        ? readableEvents[readableEvents.length - 1].created_at
+        : null,
+    newestCreatedAt:
+      readableEvents.length > 0 ? readableEvents[0].created_at : null,
+    complete: !eventLimitReached && !internalIdentityLimitReached,
+    eventRowsComplete: !eventLimitReached,
+    internalIdentityRowsFetched,
+    internalIdentityRowsComplete: !internalIdentityLimitReached,
+  },
   audienceCounts: {
     productEvents: productEvents.length,
     internalEvents: internalEvents.length,
@@ -185,41 +220,77 @@ async function findAdminUser(client, emails) {
   return null;
 }
 
-async function readInternalAnonymousIds(client, adminUserId) {
-  const { data, error } = await client
-    .from("app_events")
-    .select("anonymous_id")
-    .eq("user_id", adminUserId)
-    .not("anonymous_id", "is", null)
-    .limit(1000);
+async function readInternalAnonymousIds(client, adminUserId, generatedAt) {
+  const snapshotToIso = generatedAt.toISOString();
+  const { data, error, limitReached, totalCount } =
+    await readAnalyticsEventPages({
+      limit: EVENT_QUERY_LIMIT,
+      pageSize: SUPABASE_REST_PAGE_SIZE,
+      probeLimit: true,
+      readCount: () =>
+        readInternalIdentityCount(client, adminUserId, snapshotToIso),
+      fetchPage: ({ cursor, limit }) => {
+        const query = applyInternalIdentityFilters(
+          client
+            .from("app_events")
+            .select("id, anonymous_id, created_at"),
+          { adminUserId, snapshotToIso },
+        );
+
+        return prepareDescendingKeysetPage(query, cursor, limit);
+      },
+    });
 
   if (error) {
     fail(`internal identity query failed: ${error.code ?? "unknown"}`);
   }
 
-  return new Set(
-    (data ?? [])
-      .map((row) => row.anonymous_id)
-      .filter((value) => typeof value === "string" && value.length > 0),
+  return {
+    ids: new Set(
+      (data ?? [])
+        .map((row) => row.anonymous_id)
+        .filter((value) => typeof value === "string" && value.length > 0),
+    ),
+    rowsFetched: (data ?? []).length,
+    limitReached,
+    totalCount,
+  };
+}
+
+function readInternalIdentityCount(client, adminUserId, snapshotToIso) {
+  return applyInternalIdentityFilters(
+    client
+      .from("app_events")
+      .select("id", { count: "exact", head: true }),
+    { adminUserId, snapshotToIso },
   );
 }
 
 async function readEvents(client, range) {
   const diagnosticFilter = `(${DIAGNOSTIC_EVENT_NAMES.map((name) => `"${name}"`).join(",")})`;
-  const { data, error } = await readAnalyticsEventPages({
+  const { data, error, limitReached } = await readAnalyticsEventPages({
     limit: EVENT_QUERY_LIMIT,
     pageSize: SUPABASE_REST_PAGE_SIZE,
-    fetchPage: ({ from, to }) =>
+    probeLimit: true,
+    readCount: () =>
       client
         .from("app_events")
+        .select("id", { count: "exact", head: true })
+        .gte("created_at", range.from.toISOString())
+        .lt("created_at", range.to.toISOString())
+        .not("event_name", "in", diagnosticFilter),
+    fetchPage: ({ cursor, limit }) => {
+      const query = client
+        .from("app_events")
         .select(
-          "event_name, source, anonymous_id, user_id, session_id, submission_id, route, surface, is_in_app_browser, is_standalone_pwa, error_code, error_message, metadata, created_at",
+          "id, event_name, source, anonymous_id, user_id, session_id, submission_id, route, surface, is_in_app_browser, is_standalone_pwa, error_code, error_message, metadata, created_at",
         )
         .gte("created_at", range.from.toISOString())
         .lt("created_at", range.to.toISOString())
-        .not("event_name", "in", diagnosticFilter)
-        .order("created_at", { ascending: false })
-        .range(from, to),
+        .not("event_name", "in", diagnosticFilter);
+
+      return prepareDescendingKeysetPage(query, cursor, limit);
+    },
   });
 
   if (error) {
@@ -228,7 +299,7 @@ async function readEvents(client, range) {
 
   return {
     events: (data ?? []).filter((event) => Boolean(event.event_name)),
-    limitReached: (data ?? []).length >= EVENT_QUERY_LIMIT,
+    limitReached,
   };
 }
 
