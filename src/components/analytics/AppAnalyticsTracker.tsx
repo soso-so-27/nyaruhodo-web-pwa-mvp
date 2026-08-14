@@ -2,13 +2,36 @@
 
 import { usePathname } from "next/navigation";
 import { useEffect, useRef } from "react";
-import { trackProductEvent } from "../../lib/analytics/productAnalytics";
+import {
+  flushProductAnalyticsEvents,
+  trackProductEvent,
+} from "../../lib/analytics/productAnalytics";
 import { STORAGE_KEYS, readCachedJson } from "../../lib/storage";
 
 export function AppAnalyticsTracker() {
   const pathname = usePathname();
   const hasTrackedAppOpen = useRef(false);
   const hasTrackedDisplayMode = useRef(false);
+
+  useEffect(() => {
+    const retryQueuedEvents = () => {
+      void flushProductAnalyticsEvents();
+    };
+    const retryVisibleEvents = () => {
+      if (document.visibilityState === "visible") {
+        retryQueuedEvents();
+      }
+    };
+
+    retryQueuedEvents();
+    window.addEventListener("online", retryQueuedEvents);
+    document.addEventListener("visibilitychange", retryVisibleEvents);
+
+    return () => {
+      window.removeEventListener("online", retryQueuedEvents);
+      document.removeEventListener("visibilitychange", retryVisibleEvents);
+    };
+  }, []);
 
   useEffect(() => {
     if (hasTrackedAppOpen.current) {

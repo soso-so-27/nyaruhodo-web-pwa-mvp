@@ -5,6 +5,8 @@
     "start": "next start",
     "typecheck": "tsc --noEmit",
     "test:analytics-reader": "node --test tests/scripts/read-analytics-event-pages.test.mjs",
+    "test:analytics-rls": "node --test tests/scripts/analytics-rls-migration.test.mjs",
+    "test:analytics-rls:db": "playwright test -c playwright.rls-only.config.ts",
     "e2e": "playwright test",
     "e2e:full": "node scripts/run-e2e-full.mjs",
     "e2e:cross-browser": "playwright test -c playwright.cross-browser.config.ts",

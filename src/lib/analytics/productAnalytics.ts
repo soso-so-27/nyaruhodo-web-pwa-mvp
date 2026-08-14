@@ -1,10 +1,14 @@
 import { STORAGE_KEYS, readCachedJson, writeCachedJson } from "../storage";
 import { getOrCreateAnonymousId } from "../identity/anonymousId";
-import { createBrowserSupabaseClient } from "../supabase/browser";
+import {
+  createAnonymousBrowserSupabaseClient,
+  createBrowserSupabaseClient,
+} from "../supabase/browser";
 import { readOnboardingJourney } from "../onboarding/journey";
 import { readAnalyticsTrafficKind } from "./traffic";
 
 const SESSION_TIMEOUT_MS = 30 * 60 * 1000;
+const AUTH_SESSION_LOOKUP_TIMEOUT_MS = 1500;
 const MAX_QUEUE_SIZE = 200;
 const FLUSH_BATCH_SIZE = 25;
 const SOCIAL_SOURCE_VALUES = new Set([
@@ -115,37 +119,206 @@ export async function flushProductAnalyticsEvents() {
     return;
   }
 
-  const queue = readAnalyticsEventQueue();
-
-  if (queue.length === 0) {
-    return;
-  }
-
-  const batch = queue.slice(0, FLUSH_BATCH_SIZE);
-
   try {
     isFlushingAnalytics = true;
+    let authLookupFailed = false;
 
-    const { error } = await supabase
-      .from("product_analytics_events")
-      .insert(batch.map(toAnalyticsRow));
+    while (true) {
+      const queue = readAnalyticsEventQueue();
+      if (queue.length === 0) {
+        return;
+      }
 
-    if (error) {
-      return;
+      const queuedBatch = queue.slice(0, FLUSH_BATCH_SIZE);
+      let batch = queuedBatch;
+      let analyticsWriter = supabase;
+
+      if (!queuedBatch.some((event) => event.user_id)) {
+        const anonymousWriter = createAnonymousBrowserSupabaseClient();
+        if (!anonymousWriter) {
+          return;
+        }
+        analyticsWriter = anonymousWriter;
+      } else {
+        if (authLookupFailed) {
+          const anonymousWriter = createAnonymousBrowserSupabaseClient();
+          if (!anonymousWriter) {
+            return;
+          }
+          analyticsWriter = anonymousWriter;
+          batch = queue
+            .filter((event) => !event.user_id)
+            .slice(0, FLUSH_BATCH_SIZE);
+
+          if (batch.length === 0) {
+            return;
+          }
+        } else {
+          const sessionLookup = await readAnalyticsSessionUserId(supabase);
+
+          if (!sessionLookup.available) {
+            authLookupFailed = true;
+            const anonymousWriter = createAnonymousBrowserSupabaseClient();
+            if (!anonymousWriter) {
+              return;
+            }
+            analyticsWriter = anonymousWriter;
+            // An unavailable auth session must not head-of-line block anonymous
+            // events. Keep account-bound rows for a later retry and send only the
+            // rows that are valid for either browser role. Re-read after the
+            // async session lookup so events appended while it was pending are
+            // included in this flush rather than waiting for another trigger.
+            batch = readAnalyticsEventQueue()
+              .filter((event) => !event.user_id)
+              .slice(0, FLUSH_BATCH_SIZE);
+
+            if (batch.length === 0) {
+              return;
+            }
+          } else {
+            const currentUserId = sessionLookup.userId;
+            const mismatchedIds = new Set(
+              queuedBatch
+                .filter(
+                  (event) =>
+                    Boolean(event.user_id) && event.user_id !== currentUserId,
+                )
+                .map((event) => event.id),
+            );
+
+            if (mismatchedIds.size > 0) {
+              // A queued account-bound event can outlive sign-out or an account
+              // switch. Sending it would now fail RLS and block every newer event.
+              // Drop only the stale identities; never rewrite their attribution.
+              const currentQueue = readAnalyticsEventQueue();
+              writeCachedJson(
+                STORAGE_KEYS.analyticsEventQueue,
+                currentQueue.filter((event) => !mismatchedIds.has(event.id)),
+              );
+              batch = queuedBatch.filter((event) => !mismatchedIds.has(event.id));
+            }
+          }
+        }
+      }
+
+      if (batch.length === 0) {
+        continue;
+      }
+
+      // app_events is the canonical dashboard source, so commit it before the
+      // compatibility sink. A later identity change can then lose only the
+      // legacy copy, never the PMF/dashboard event.
+      const appEventsSucceeded = await insertAnalyticsRowsIdempotently(
+        analyticsWriter,
+        "app_events",
+        batch.map(toAppEventRow),
+      );
+
+      if (!appEventsSucceeded) {
+        return;
+      }
+
+      const productAnalyticsSucceeded = await insertAnalyticsRowsIdempotently(
+        analyticsWriter,
+        "product_analytics_events",
+        batch.map(toAnalyticsRow),
+      );
+
+      if (!productAnalyticsSucceeded) {
+        return;
+      }
+
+      const sentIds = new Set(batch.map((event) => event.id));
+      const currentQueue = readAnalyticsEventQueue();
+      const remainingQueue = currentQueue.filter(
+        (event) => !sentIds.has(event.id),
+      );
+      writeCachedJson(STORAGE_KEYS.analyticsEventQueue, remainingQueue);
     }
-
-    await supabase.from("app_events").insert(batch.map(toAppEventRow));
-
-    const currentQueue = readAnalyticsEventQueue();
-    writeCachedJson(
-      STORAGE_KEYS.analyticsEventQueue,
-      currentQueue.slice(batch.length),
-    );
   } catch {
     // Keep the local queue and retry later.
   } finally {
     isFlushingAnalytics = false;
   }
+}
+
+async function readAnalyticsSessionUserId(
+  supabase: BrowserSupabaseClient,
+): Promise<
+  | { available: true; userId: string | null }
+  | { available: false }
+> {
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const unavailable = { available: false } as const;
+
+  try {
+    return await Promise.race([
+      supabase.auth
+        .getSession()
+        .then(({ data, error }) =>
+          error
+            ? unavailable
+            : ({
+                available: true,
+                userId: data.session?.user?.id ?? null,
+              } as const),
+        )
+        .catch(() => unavailable),
+      new Promise<typeof unavailable>((resolve) => {
+        timeoutId = setTimeout(
+          () => resolve(unavailable),
+          AUTH_SESSION_LOOKUP_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
+  }
+}
+
+type AnalyticsTable = "app_events" | "product_analytics_events";
+type BrowserSupabaseClient = NonNullable<
+  ReturnType<typeof createBrowserSupabaseClient>
+>;
+
+async function insertAnalyticsRowsIdempotently(
+  supabase: BrowserSupabaseClient,
+  table: AnalyticsTable,
+  rows: Array<Record<string, unknown>>,
+) {
+  const { error } = await supabase.from(table).insert(rows);
+
+  if (!error) {
+    return true;
+  }
+
+  if (!isAnalyticsPrimaryKeyConflict(error, table)) {
+    return false;
+  }
+
+  // A mixed batch with one duplicate is rolled back atomically. Retry each
+  // row so genuine new events are still inserted, and accept only an exact
+  // primary-key duplicate as an idempotent success.
+  for (const row of rows) {
+    const { error: rowError } = await supabase.from(table).insert(row);
+    if (rowError && !isAnalyticsPrimaryKeyConflict(rowError, table)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function isAnalyticsPrimaryKeyConflict(
+  error: { code?: string; message?: string },
+  table: AnalyticsTable,
+) {
+  return (
+    error.code === "23505" &&
+    error.message?.includes(`${table}_pkey`) === true
+  );
 }
 
 function shouldSkipAnalyticsForCurrentRoute() {
@@ -168,11 +341,31 @@ export function readAnalyticsEventQueue(): ProductAnalyticsEvent[] {
 
   try {
     const parsed = readCachedJson<unknown>(STORAGE_KEYS.analyticsEventQueue);
-    return Array.isArray(parsed)
+    const events = Array.isArray(parsed)
       ? parsed
           .map(sanitizeQueuedAnalyticsEvent)
           .filter((event): event is ProductAnalyticsEvent => Boolean(event))
       : [];
+    let didAddStableId = false;
+    const eventsWithStableIds = events.map((event) => {
+      if (isAnalyticsEventId(event.id)) {
+        return event;
+      }
+
+      didAddStableId = true;
+      return { ...event, id: createId() };
+    });
+
+    if (didAddStableId) {
+      // Persist IDs before attempting either remote write so a partial failure
+      // can retry both sinks with the same primary keys.
+      writeCachedJson(
+        STORAGE_KEYS.analyticsEventQueue,
+        eventsWithStableIds,
+      );
+    }
+
+    return eventsWithStableIds;
   } catch {
     return [];
   }
@@ -382,7 +575,20 @@ function createId() {
     return globalThis.crypto.randomUUID();
   }
 
-  return `id-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (token) => {
+    const random = Math.floor(Math.random() * 16);
+    const value = token === "x" ? random : (random & 0x3) | 0x8;
+    return value.toString(16);
+  });
+}
+
+function isAnalyticsEventId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      value,
+    )
+  );
 }
 
 function toAnalyticsRow(event: ProductAnalyticsEvent) {

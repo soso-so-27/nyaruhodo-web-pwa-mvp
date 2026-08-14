@@ -4,6 +4,7 @@ import { AUTH_STORAGE_KEY } from "../authDebug";
 import { getSupabasePublicConfig } from "./config";
 
 let browserClient: SupabaseClient | null = null;
+let anonymousBrowserClient: SupabaseClient | null = null;
 
 export function createBrowserSupabaseClient() {
   const config = getSupabasePublicConfig();
@@ -24,4 +25,22 @@ export function createBrowserSupabaseClient() {
   });
 
   return browserClient;
+}
+
+export function createAnonymousBrowserSupabaseClient() {
+  const config = getSupabasePublicConfig();
+
+  if (!config || typeof window === "undefined") {
+    return null;
+  }
+
+  anonymousBrowserClient ??= createClient(config.url, config.anonKey, {
+    auth: {
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      persistSession: false,
+    },
+  });
+
+  return anonymousBrowserClient;
 }

@@ -60,6 +60,7 @@ const useExternalServer = Boolean(process.env.PLAYWRIGHT_BASE_URL);
 
 const desktopSpecs = [
   "**/beta-release-smoke.spec.ts",
+  "**/analytics-rls.spec.ts",
   "**/admin-analytics-logic.spec.ts",
   "**/admin-analytics-ui.spec.ts",
   "**/cat-celebrations-logic.spec.ts",
