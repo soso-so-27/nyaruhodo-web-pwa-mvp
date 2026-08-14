@@ -5,12 +5,19 @@ import {
   buildAdminAnalytics,
   buildAnalyticsPeriodRange,
   classifyAnalyticsIssues,
-  isInternalAnalyticsEvent,
+  partitionAnalyticsEventsByAudience,
   readAnalyticsJourneyId,
   readAnalyticsAudience,
   readAnalyticsPeriod,
   type AdminAnalyticsEvent,
 } from "../../../../lib/analytics/adminAnalytics";
+import {
+  applyInternalIdentityFilters,
+  isPagedRowsConsistencyError,
+  prepareDescendingKeysetPage,
+  readPagedRows,
+  verifyStableTotalCount,
+} from "../../../../lib/analytics/readPagedRows";
 import { createSupabaseAdminClient } from "../../../../lib/supabase/admin";
 
 export const dynamic = "force-dynamic";
@@ -22,6 +29,16 @@ const DIAGNOSTIC_EVENT_NAMES = [
   "photo_sw_cache_configured",
   "photo_sw_cache_hit",
 ] as const;
+
+type InternalIdentityRow = {
+  id: string;
+  anonymous_id: string | null;
+  created_at: string;
+};
+
+type AnalyticsEventQueryRow = AdminAnalyticsEvent & {
+  id: string;
+};
 
 export async function GET(request: Request) {
   const access = await requireAdminAccess(request);
@@ -45,23 +62,27 @@ export async function GET(request: Request) {
   const url = new URL(request.url);
   const period = readAnalyticsPeriod(url.searchParams.get("period"));
   const audience = readAnalyticsAudience(url.searchParams.get("audience"));
-  const range = buildAnalyticsPeriodRange(period);
-  const { data: linkedAdminRows, error: linkedAdminError } = await supabase
-    .from("app_events")
-    .select("anonymous_id")
-    .eq("user_id", access.user.id)
-    .not("anonymous_id", "is", null)
-    .limit(1000);
+  const generatedAt = new Date();
+  const range = buildAnalyticsPeriodRange(period, generatedAt);
+  const linkedAdminRead = await readInternalIdentityRows({
+    supabase,
+    adminUserId: access.user.id,
+    snapshotToIso: generatedAt.toISOString(),
+  });
 
-  if (linkedAdminError) {
+  if (linkedAdminRead.error || linkedAdminRead.totalCount === null) {
     return NextResponse.json(
-      { error: "analytics_internal_identity_query_failed" },
-      { status: 500 },
+      {
+        error: isPagedRowsConsistencyError(linkedAdminRead.error)
+          ? "analytics_dataset_changed_retry"
+          : "analytics_internal_identity_query_failed",
+      },
+      { status: isPagedRowsConsistencyError(linkedAdminRead.error) ? 409 : 500 },
     );
   }
 
   const internalAnonymousIds = new Set(
-    (linkedAdminRows ?? [])
+    (linkedAdminRead.rows ?? [])
       .map((row) => row.anonymous_id)
       .filter((value): value is string => Boolean(value)),
   );
@@ -71,51 +92,59 @@ export async function GET(request: Request) {
   }
 
   const diagnosticFilter = `(${DIAGNOSTIC_EVENT_NAMES.map((name) => `"${name}"`).join(",")})`;
-  const { data, error } = await readAnalyticsEvents({
+  const analyticsRead = await readAnalyticsEvents({
     supabase,
     fromIso: range.from.toISOString(),
     toIso: range.to.toISOString(),
     diagnosticFilter,
   });
 
-  if (error) {
+  if (analyticsRead.error) {
     return NextResponse.json(
-      { error: "analytics_query_failed" },
-      { status: 500 },
+      {
+        error: isPagedRowsConsistencyError(analyticsRead.error)
+          ? "analytics_dataset_changed_retry"
+          : "analytics_query_failed",
+      },
+      { status: isPagedRowsConsistencyError(analyticsRead.error) ? 409 : 500 },
     );
   }
 
-  const readableEvents = ((data ?? []) as AdminAnalyticsEvent[]).filter((event) =>
-    Boolean(event.event_name),
-  );
-  const directlyInternalEvents = readableEvents.filter((event) =>
-    isInternalAnalyticsEvent(event, {
+  const internalIdentityStabilityError = await verifyStableTotalCount({
+    expectedTotalCount: linkedAdminRead.totalCount,
+    readCount: () =>
+      readInternalIdentityCount({
+        supabase,
+        adminUserId: access.user.id,
+        snapshotToIso: generatedAt.toISOString(),
+      }),
+  });
+  if (internalIdentityStabilityError) {
+    return NextResponse.json(
+      {
+        error: isPagedRowsConsistencyError(internalIdentityStabilityError)
+          ? "analytics_dataset_changed_retry"
+          : "analytics_internal_identity_query_failed",
+      },
+      {
+        status: isPagedRowsConsistencyError(internalIdentityStabilityError)
+          ? 409
+          : 500,
+      },
+    );
+  }
+
+  const readableEvents = (
+    (analyticsRead.rows ?? []) as AdminAnalyticsEvent[]
+  ).filter((event) => Boolean(event.event_name));
+  const { internalEvents, productEvents } = partitionAnalyticsEventsByAudience(
+    readableEvents,
+    {
       adminUserId: access.user.id,
       internalAnonymousIds,
-    }),
-  );
-  const internalJourneyIds = new Set(
-    directlyInternalEvents
-      .map(readAnalyticsJourneyId)
-      .filter((value): value is string => Boolean(value)),
-  );
-  const directlyInternalEventSet = new Set(directlyInternalEvents);
-  const internalEvents = readableEvents.filter(
-    (event) => {
-      if (directlyInternalEventSet.has(event)) {
-        return true;
-      }
-
-      const journeyId = readAnalyticsJourneyId(event);
-      return Boolean(journeyId && internalJourneyIds.has(journeyId));
     },
   );
-  const internalEventSet = new Set(internalEvents);
-  const productEvents = readableEvents.filter(
-    (event) => !internalEventSet.has(event),
-  );
   const events = audience === "internal" ? internalEvents : productEvents;
-  const generatedAt = new Date();
   const summary = buildAdminAnalytics(events, generatedAt);
   const issues = classifyAnalyticsIssues(events);
 
@@ -128,7 +157,8 @@ export async function GET(request: Request) {
       to: range.to.toISOString(),
     },
     totalEvents: events.length,
-    eventLimitReached: readableEvents.length >= EVENT_QUERY_LIMIT,
+    eventLimitReached: analyticsRead.limitReached,
+    internalIdentityLimitReached: linkedAdminRead.limitReached,
     diagnosticEventsExcluded: true,
     audienceCounts: {
       productEvents: productEvents.length,
@@ -150,6 +180,65 @@ export async function GET(request: Request) {
   });
 }
 
+async function readInternalIdentityRows({
+  supabase,
+  adminUserId,
+  snapshotToIso,
+}: {
+  supabase: NonNullable<ReturnType<typeof createSupabaseAdminClient>>;
+  adminUserId: string;
+  snapshotToIso: string;
+}) {
+  return readPagedRows<InternalIdentityRow>({
+    limit: EVENT_QUERY_LIMIT,
+    pageSize: EVENT_QUERY_PAGE_SIZE,
+    probeLimit: true,
+    readCount: () =>
+      readInternalIdentityCount({
+        supabase,
+        adminUserId,
+        snapshotToIso,
+      }),
+    readCursor: (row) => ({
+      createdAt: row.created_at,
+      id: row.id,
+    }),
+    fetchPage: async ({ cursor, limit }) => {
+      const query = applyInternalIdentityFilters(
+        supabase
+          .from("app_events")
+          .select("id, anonymous_id, created_at"),
+        { adminUserId, snapshotToIso },
+      );
+
+      const { data, error } = await prepareDescendingKeysetPage(
+        query,
+        cursor,
+        limit,
+      );
+
+      return { data: (data ?? []) as InternalIdentityRow[], error };
+    },
+  });
+}
+
+function readInternalIdentityCount({
+  supabase,
+  adminUserId,
+  snapshotToIso,
+}: {
+  supabase: NonNullable<ReturnType<typeof createSupabaseAdminClient>>;
+  adminUserId: string;
+  snapshotToIso: string;
+}) {
+  return applyInternalIdentityFilters(
+    supabase
+      .from("app_events")
+      .select("id", { count: "exact", head: true }),
+    { adminUserId, snapshotToIso },
+  );
+}
+
 async function readAnalyticsEvents({
   supabase,
   fromIso,
@@ -161,41 +250,40 @@ async function readAnalyticsEvents({
   toIso: string;
   diagnosticFilter: string;
 }) {
-  const rows: AdminAnalyticsEvent[] = [];
+  return readPagedRows<AnalyticsEventQueryRow>({
+    limit: EVENT_QUERY_LIMIT,
+    pageSize: EVENT_QUERY_PAGE_SIZE,
+    probeLimit: true,
+    readCount: () =>
+      supabase
+        .from("app_events")
+        .select("id", { count: "exact", head: true })
+        .gte("created_at", fromIso)
+        .lt("created_at", toIso)
+        .not("event_name", "in", diagnosticFilter),
+    readCursor: (row) => ({
+      createdAt: row.created_at,
+      id: row.id,
+    }),
+    fetchPage: async ({ cursor, limit }) => {
+      const query = supabase
+        .from("app_events")
+        .select(
+          "id, event_name, source, anonymous_id, user_id, session_id, submission_id, route, surface, is_in_app_browser, is_standalone_pwa, error_code, error_message, metadata, created_at",
+        )
+        .gte("created_at", fromIso)
+        .lt("created_at", toIso)
+        .not("event_name", "in", diagnosticFilter);
 
-  for (
-    let offset = 0;
-    offset < EVENT_QUERY_LIMIT;
-    offset += EVENT_QUERY_PAGE_SIZE
-  ) {
-    const to = Math.min(
-      offset + EVENT_QUERY_PAGE_SIZE - 1,
-      EVENT_QUERY_LIMIT - 1,
-    );
-    const { data, error } = await supabase
-      .from("app_events")
-      .select(
-        "event_name, source, anonymous_id, user_id, session_id, submission_id, route, surface, is_in_app_browser, is_standalone_pwa, error_code, error_message, metadata, created_at",
-      )
-      .gte("created_at", fromIso)
-      .lt("created_at", toIso)
-      .not("event_name", "in", diagnosticFilter)
-      .order("created_at", { ascending: false })
-      .range(offset, to);
+      const { data, error } = await prepareDescendingKeysetPage(
+        query,
+        cursor,
+        limit,
+      );
 
-    if (error) {
-      return { data: null, error };
-    }
-
-    const page = (data ?? []) as AdminAnalyticsEvent[];
-    rows.push(...page);
-
-    if (page.length < to - offset + 1) {
-      break;
-    }
-  }
-
-  return { data: rows, error: null };
+      return { data: (data ?? []) as AnalyticsEventQueryRow[], error };
+    },
+  });
 }
 
 function readAnonymousIdHeader(request: Request) {

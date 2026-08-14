@@ -5,6 +5,7 @@ import {
   buildAnalyticsPeriodRange,
   classifyAnalyticsIssues,
   isInternalAnalyticsEvent,
+  partitionAnalyticsEventsByAudience,
   PUBLIC_LAUNCH_AT_ISO,
   readAnalyticsPeriod,
   type AdminAnalyticsEvent,
@@ -702,6 +703,141 @@ test.describe("admin analytics logic", () => {
     });
   });
 
+  test("keeps exchange cleanup reentry as an actionable incident", () => {
+    const events = [
+      event("exchange-user", "onboarding_completed_reentry_blocked", 0, {
+        surface: "exchange",
+      }),
+    ];
+
+    const issues = classifyAnalyticsIssues(events);
+    const result = buildAdminAnalytics(
+      events,
+      new Date(BASE_TIME + 10 * 60_000),
+    );
+
+    expect(issues.expected).toHaveLength(0);
+    expect(issues.incidents.actionable).toHaveLength(1);
+    expect(result.operationalStatus).toMatchObject({
+      level: "action",
+      unresolvedIncidents: 1,
+      freshIncidents: 1,
+      expectedReentrySurge: null,
+    });
+  });
+
+  test("elevates repeated reentry guards to a watch-level rolling surge", () => {
+    const events = Array.from({ length: 8 }, (_, index) =>
+      event("looping-user", "onboarding_completed_reentry_blocked", index),
+    );
+    const latestAt = new Date(BASE_TIME + 7 * 60_000).toISOString();
+
+    const issues = classifyAnalyticsIssues(events);
+    const result = buildAdminAnalytics(
+      events,
+      new Date(BASE_TIME + 10 * 60_000),
+    );
+
+    expect(issues.incidents.actionable).toHaveLength(0);
+    expect(result.overview.find((item) => item.key === "needs_attention")).toMatchObject({
+      users: 0,
+      events: 0,
+    });
+    expect(result.operationalStatus).toMatchObject({
+      level: "watch",
+      unresolvedIncidents: 0,
+      latestAt,
+      expectedReentrySurge: {
+        events: 8,
+        actors: 1,
+        maxEventsPerActor: 8,
+        latestAt,
+        windowMinutes: 60,
+      },
+    });
+  });
+
+  test("starts the recent reentry surge at exactly 20 events across actors", () => {
+    const events = Array.from({ length: 20 }, (_, index) =>
+      event(
+        `returning-${index}`,
+        "onboarding_completed_reentry_blocked",
+        index,
+      ),
+    );
+    const now = new Date(BASE_TIME + 30 * 60_000);
+
+    const belowBoundary = buildAdminAnalytics(events.slice(0, 19), now);
+    const atBoundary = buildAdminAnalytics(events, now);
+
+    expect(belowBoundary.operationalStatus).toMatchObject({
+      level: "ok",
+      expectedReentrySurge: null,
+    });
+    expect(atBoundary.operationalStatus).toMatchObject({
+      level: "watch",
+      expectedReentrySurge: {
+        events: 20,
+        actors: 20,
+        maxEventsPerActor: 1,
+      },
+    });
+  });
+
+  test("does not keep a launch-period reentry surge yellow after its rolling window", () => {
+    const events = Array.from({ length: 20 }, (_, index) =>
+      event(`old-reentry-${index}`, "onboarding_completed_reentry_blocked", index),
+    );
+
+    const result = buildAdminAnalytics(
+      events,
+      new Date(BASE_TIME + 2 * 60 * 60_000),
+    );
+
+    expect(result.operationalStatus).toMatchObject({
+      level: "ok",
+      expectedReentrySurge: null,
+    });
+  });
+
+  test("does not collapse unidentified reentries into one actor", () => {
+    const events = Array.from({ length: 8 }, (_, index) => ({
+      ...event("placeholder", "onboarding_completed_reentry_blocked", index),
+      anonymous_id: null,
+      session_id: null,
+    }));
+
+    const result = buildAdminAnalytics(
+      events,
+      new Date(BASE_TIME + 10 * 60_000),
+    );
+
+    expect(result.operationalStatus).toMatchObject({
+      level: "ok",
+      expectedReentrySurge: null,
+    });
+  });
+
+  test("keeps scattered reentry guards below the surge threshold", () => {
+    const events = Array.from({ length: 7 }, (_, index) =>
+      event(
+        `returning-${index}`,
+        "onboarding_completed_reentry_blocked",
+        index,
+      ),
+    );
+
+    const result = buildAdminAnalytics(
+      events,
+      new Date(BASE_TIME + 10 * 60_000),
+    );
+
+    expect(result.operationalStatus).toMatchObject({
+      level: "ok",
+      expectedReentrySurge: null,
+    });
+  });
+
   test("uses action only for fresh or spreading unresolved incidents", () => {
     const events = [
       event("actor-a", "onboarding_delivery_blocked", 0, {
@@ -765,6 +901,36 @@ test.describe("admin analytics logic", () => {
         context,
       ),
     ).toBe(false);
+  });
+
+  test("propagates an internal classification across a shared journey", () => {
+    const journeyId = "onbj_77777777-7777-4777-8777-777777777777";
+    const internalStart = event("admin-browser", "onboarding_intro_view", 0, {
+      route: "/admin/analytics",
+      metadata: { journey_id: journeyId },
+    });
+    const continuedJourney = event(
+      "external-browser",
+      "onboarding_photo_submitted",
+      1,
+      { metadata: { journey_id: journeyId } },
+    );
+    const publicJourney = event("public-user", "onboarding_intro_view", 2, {
+      metadata: {
+        journey_id: "onbj_88888888-8888-4888-8888-888888888888",
+      },
+    });
+
+    const result = partitionAnalyticsEventsByAudience(
+      [internalStart, continuedJourney, publicJourney],
+      {
+        adminUserId: "admin-user",
+        internalAnonymousIds: new Set(),
+      },
+    );
+
+    expect(result.internalEvents).toEqual([internalStart, continuedJourney]);
+    expect(result.productEvents).toEqual([publicJourney]);
   });
 
   test("keeps only unresolved failures in needs-attention counts", () => {

@@ -28,8 +28,10 @@
 ## 運用判定
 
 - **赤**: 直近30分の未解決、または60分以内に同じ失敗が2 ID以上へ波及。対象IDの後続イベントを直ちに確認する。
-- **黄**: 30分より前の未解決のみ。新規再発を監視する。
-- **緑**: 未解決なし。回復済み・想定内は別記する。
+- **黄**: 30分より前の未解決のみ、または直近60分の完了後再入場ガードが20件以上・同一の識別IDで8件以上。新規再発や導線ループを監視する。
+- **緑**: 未解決なし、かつ完了後の再入場ガード急増なし。回復済み・想定内は別記する。
+
+`onboarding_completed_reentry_blocked` は、通常のオンボーディング再訪と引き継ぎ継続では想定内として扱う。ただし `surface=exchange` はローカル写真の整理を伴うため未解決候補から除外しない。識別IDがない記録は60分の総件数には含めるが、「同一IDで8件」の判定では1 IDへまとめない。
 
 20時15分以降は、`20時便の確認を開始` と `20時便が成立` の識別ID差を最優先で確認する。差があり、未解決の夜便確認失敗がある場合は赤として扱う。
 
@@ -99,3 +101,14 @@ read-onlyで別途監査し、UPDATE/DELETEによるcleanupは明示承認を得
 また、任意のanonymous ID・event内容・大量送信はこのRLSだけでは防げない。
 PMF判断の信頼境界をさらに上げる段階では、server ingestion、event whitelist、
 payload上限、rate limitへ移行し、browser table INSERTを廃止する。
+
+## Reader completeness contract
+
+- `app_events` と管理者端末の識別行は1ページ1,000件で読み、20,000件を返した場合だけ20,001件目をprobeする。
+- API/CLI開始時刻を`created_at`上限としてevent行・internal identity行の両方に適用する。遅延到着行は各datasetの初回count前なら含まれ得るが、読み取り中の集合変化は後述のcount再照合で検出して集計を破棄する。
+- `created_at desc, id desc` のkeysetで次ページを読み、同一時刻の行や読み取り中の新規INSERTによってページ境界がずれないようにする。timestamp比較はPostgresのmicrosecond精度を維持する。
+- 各読み取り前後のexact count、strictなkeyset順、`min(count, 20,000)`件の取得数、20,001件目probeを照合する。さらにevent読み取り完了後、同一snapshot/filterのinternal identity exact countを再確認し、2つの読み取り間に入った履歴行も検出する。不一致時は部分集計を破棄し、管理APIは409 `analytics_dataset_changed_retry`、CLIはerrorで終了する。高コストな全件再読込を自動反復せず、利用者が再読込する。
+- 管理APIは `eventLimitReached` と `internalIdentityLimitReached` を別々に返す。どちらかがtrueなら、管理画面は該当する集計が不完全であることを警告する。
+- 本番reader snapshotの `fetch.complete` は、event行とinternal identity行の両方が完全な場合だけtrueにする。
+- snapshotの `schemaVersion` は既存consumerとの互換性のため1を維持し、上記completeness項目は後方互換な追加フィールドとして扱う。
+- internal判定されたイベントの `journey_id` は、同じjourneyの別browserイベントにも伝播する。管理APIとCLI readerは同じ共通関数を使う。

@@ -391,6 +391,10 @@ export function buildAdminAnalytics(
 ) {
   const issues = classifyAnalyticsIssues(events);
   const unresolvedIncidents = issues.incidents.actionable;
+  const expectedReentrySurge = detectExpectedReentrySurge(
+    issues.expected,
+    now,
+  );
 
   return {
     overview: [
@@ -431,7 +435,10 @@ export function buildAdminAnalytics(
     environment: buildEnvironmentBreakdown(events),
     journeyCases: buildJourneyCases(events),
     retention: buildRetention(events, now),
-    operationalStatus: buildOperationalStatus(unresolvedIncidents, now),
+    operationalStatus: applyExpectedReentrySurge(
+      buildOperationalStatus(unresolvedIncidents, now),
+      expectedReentrySurge,
+    ),
     errorSummary: buildIncidentSummary(unresolvedIncidents),
     issueSummary: {
       recovered: buildIncidentSummary(issues.incidents.recovered),
@@ -566,9 +573,44 @@ export function isInternalAnalyticsEvent(
   );
 }
 
+export function partitionAnalyticsEventsByAudience(
+  events: AdminAnalyticsEvent[],
+  {
+    adminUserId,
+    internalAnonymousIds,
+  }: {
+    adminUserId: string;
+    internalAnonymousIds: ReadonlySet<string>;
+  },
+) {
+  const directlyInternalEvents = events.filter((event) =>
+    isInternalAnalyticsEvent(event, { adminUserId, internalAnonymousIds }),
+  );
+  const internalJourneyIds = new Set(
+    directlyInternalEvents
+      .map(readAnalyticsJourneyId)
+      .filter((value): value is string => Boolean(value)),
+  );
+  const directlyInternalEventSet = new Set(directlyInternalEvents);
+  const internalEvents = events.filter((event) => {
+    if (directlyInternalEventSet.has(event)) {
+      return true;
+    }
+
+    const journeyId = readAnalyticsJourneyId(event);
+    return Boolean(journeyId && internalJourneyIds.has(journeyId));
+  });
+  const internalEventSet = new Set(internalEvents);
+
+  return {
+    internalEvents,
+    productEvents: events.filter((event) => !internalEventSet.has(event)),
+  };
+}
+
 function isExpectedOperationalEvent(event: AdminAnalyticsEvent) {
   if (event.event_name === "onboarding_completed_reentry_blocked") {
-    return true;
+    return event.surface !== "exchange";
   }
 
   if (
@@ -1969,6 +2011,95 @@ function buildOperationalStatus(
     spreadIssueCount,
     latestAt,
   };
+}
+
+const EXPECTED_REENTRY_EVENT_NAME = "onboarding_completed_reentry_blocked";
+const EXPECTED_REENTRY_SURGE_EVENTS = 20;
+const EXPECTED_REENTRY_SURGE_EVENTS_PER_ACTOR = 8;
+const EXPECTED_REENTRY_SURGE_WINDOW_MS = SPREAD_WINDOW_MS;
+
+function detectExpectedReentrySurge(
+  expected: AdminAnalyticsEvent[],
+  now: Date,
+) {
+  const nowMs = now.getTime();
+  const reentryEvents = expected.filter(
+    (event) =>
+      event.event_name === EXPECTED_REENTRY_EVENT_NAME &&
+      isWithinRecentWindow(
+        event.created_at,
+        nowMs,
+        EXPECTED_REENTRY_SURGE_WINDOW_MS,
+      ),
+  );
+  const eventsPerActor = new Map<string, number>();
+  let unidentifiedEvents = 0;
+
+  for (const event of reentryEvents) {
+    const actorId = getActorId(event);
+    if (!actorId) {
+      unidentifiedEvents += 1;
+      continue;
+    }
+    eventsPerActor.set(actorId, (eventsPerActor.get(actorId) ?? 0) + 1);
+  }
+
+  const maxEventsPerActor = Math.max(0, ...eventsPerActor.values());
+  const latestAt = reentryEvents.reduce<string | null>((latest, event) => {
+    if (!latest || Date.parse(event.created_at) > Date.parse(latest)) {
+      return event.created_at;
+    }
+    return latest;
+  }, null);
+
+  return {
+    isSurge:
+      reentryEvents.length >= EXPECTED_REENTRY_SURGE_EVENTS ||
+      maxEventsPerActor >= EXPECTED_REENTRY_SURGE_EVENTS_PER_ACTOR,
+    events: reentryEvents.length,
+    actors: eventsPerActor.size,
+    maxEventsPerActor,
+    unidentifiedEvents,
+    latestAt,
+    windowMinutes: EXPECTED_REENTRY_SURGE_WINDOW_MS / 60_000,
+  };
+}
+
+function applyExpectedReentrySurge(
+  status: ReturnType<typeof buildOperationalStatus>,
+  surge: ReturnType<typeof detectExpectedReentrySurge>,
+) {
+  if (!surge.isSurge) {
+    return { ...status, expectedReentrySurge: null };
+  }
+
+  return {
+    ...status,
+    level:
+      status.level === "ok"
+        ? ("watch" as AnalyticsOperationalLevel)
+        : status.level,
+    latestAt: latestTimestamp(status.latestAt, surge.latestAt),
+    expectedReentrySurge: {
+      events: surge.events,
+      actors: surge.actors,
+      maxEventsPerActor: surge.maxEventsPerActor,
+      unidentifiedEvents: surge.unidentifiedEvents,
+      latestAt: surge.latestAt,
+      windowMinutes: surge.windowMinutes,
+    },
+  };
+}
+
+function latestTimestamp(left: string | null, right: string | null) {
+  if (!left) {
+    return right;
+  }
+  if (!right) {
+    return left;
+  }
+
+  return Date.parse(right) > Date.parse(left) ? right : left;
 }
 
 function isWithinRecentWindow(value: string, nowMs: number, windowMs: number) {

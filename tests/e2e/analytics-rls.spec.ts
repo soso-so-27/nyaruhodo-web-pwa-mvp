@@ -2,6 +2,11 @@ import { expect, test } from "@playwright/test";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  prepareDescendingKeysetPage,
+  readPagedRows,
+  type DescendingKeysetCursor,
+} from "../../src/lib/analytics/readPagedRows";
 
 const ANALYTICS_TABLES = [
   "product_analytics_events",
@@ -23,6 +28,11 @@ type TestUser = {
   email: string;
   id: string;
   password: string;
+};
+
+type AppEventKeysetRow = {
+  created_at: string;
+  id: string;
 };
 
 const localSupabase = readLocalSupabaseConfig();
@@ -208,6 +218,145 @@ test.describe("analytics event RLS", () => {
       }
     }
   });
+
+  test("reads app_events through the real descending keyset query without losing microseconds", async () => {
+    const config = localSupabase!;
+    const adminSupabase = createSupabaseClient(
+      config.url,
+      config.serviceRoleKey,
+    );
+    const runId = crypto.randomUUID();
+    const anonymousId = `e2e-analytics-keyset-${runId}`;
+    const eventName = `e2e_analytics_keyset_${runId}`;
+    const idBase = crypto.randomUUID().slice(0, -1);
+    const ids = {
+      newest: `${idBase}1`,
+      tiedHigher: `${idBase}3`,
+      tiedLower: `${idBase}2`,
+      oldest: `${idBase}4`,
+    };
+    const controlledIds = Object.values(ids);
+    // UUID order intentionally opposes timestamp order, while the tied rows
+    // force the `created_at.eq + id.lt` arm of the PostgREST `.or(...)` cursor.
+    const controlledRows = [
+      {
+        id: ids.newest,
+        created_at: "2026-08-14T01:23:45.123900+00:00",
+      },
+      {
+        id: ids.tiedHigher,
+        created_at: "2026-08-14T01:23:45.123500+00:00",
+      },
+      {
+        id: ids.tiedLower,
+        created_at: "2026-08-14T01:23:45.123500+00:00",
+      },
+      {
+        id: ids.oldest,
+        created_at: "2026-08-14T01:23:45.123100+00:00",
+      },
+    ];
+    const expectedIds = [
+      ids.newest,
+      ids.tiedHigher,
+      ids.tiedLower,
+      ids.oldest,
+    ];
+
+    const readCount = async () => {
+      const { count, error } = await adminSupabase
+        .from("app_events")
+        .select("id", { count: "exact", head: true })
+        .eq("event_name", eventName)
+        .eq("anonymous_id", anonymousId)
+        .in("id", controlledIds);
+      return { count, error };
+    };
+    const fetchPage = async ({
+      cursor,
+      limit,
+    }: {
+      cursor: DescendingKeysetCursor | null;
+      limit: number;
+    }) => {
+      const query = adminSupabase
+        .from("app_events")
+        .select("id, created_at")
+        .eq("event_name", eventName)
+        .eq("anonymous_id", anonymousId)
+        .in("id", controlledIds);
+      const { data, error } = await prepareDescendingKeysetPage(
+        query,
+        cursor,
+        limit,
+      );
+      return { data: data as AppEventKeysetRow[] | null, error };
+    };
+
+    try {
+      const { error: insertError } = await adminSupabase
+        .from("app_events")
+        .insert(
+          controlledRows.map((row) => ({
+            ...row,
+            anonymous_id: anonymousId,
+            event_name: eventName,
+            metadata: { scenario: "descending-keyset-db-integration" },
+            route: "/e2e/analytics-keyset",
+            session_id: anonymousId,
+            source: "unknown",
+          })),
+        );
+      expect(insertError).toBeNull();
+
+      const fullRead = await readPagedRows<AppEventKeysetRow>({
+        limit: controlledRows.length,
+        pageSize: 1,
+        probeLimit: true,
+        readCount,
+        readCursor: (row) => ({ createdAt: row.created_at, id: row.id }),
+        fetchPage,
+      });
+
+      expect(fullRead.error).toBeNull();
+      expect(fullRead.totalCount).toBe(controlledRows.length);
+      expect(fullRead.limitReached).toBe(false);
+      expect(fullRead.rows?.map((row) => row.id)).toEqual(expectedIds);
+      expect(
+        new Set(fullRead.rows?.map((row) => row.created_at)).size,
+      ).toBe(3);
+      expect(
+        new Set(fullRead.rows?.map((row) => Date.parse(row.created_at))).size,
+      ).toBe(1);
+
+      const limitedRead = await readPagedRows<AppEventKeysetRow>({
+        limit: 3,
+        pageSize: 1,
+        probeLimit: true,
+        readCount,
+        readCursor: (row) => ({ createdAt: row.created_at, id: row.id }),
+        fetchPage,
+      });
+
+      expect(limitedRead.error).toBeNull();
+      expect(limitedRead.totalCount).toBe(controlledRows.length);
+      expect(limitedRead.limitReached).toBe(true);
+      expect(limitedRead.rows?.map((row) => row.id)).toEqual(
+        expectedIds.slice(0, 3),
+      );
+    } finally {
+      const { error: cleanupError } = await adminSupabase
+        .from("app_events")
+        .delete()
+        .eq("event_name", eventName)
+        .eq("anonymous_id", anonymousId)
+        .in("id", controlledIds);
+      expect.soft(cleanupError).toBeNull();
+      const cleanupCount = await readCount();
+      expect.soft(cleanupCount.error).toBeNull();
+      expect.soft(cleanupCount.count).toBe(0);
+    }
+  });
 });
 
 async function expectInsertSuccess(
@@ -389,7 +538,13 @@ function readLocalSupabaseConfig() {
   const serviceRoleKey =
     process.env.SUPABASE_SERVICE_ROLE_KEY ?? env.SUPABASE_SERVICE_ROLE_KEY;
 
-  if (!url || !anonKey || !serviceRoleKey || !isLoopbackUrl(url)) {
+  if (url && !isLoopbackUrl(url)) {
+    throw new Error(
+      "analytics DB E2E refuses a non-loopback or invalid Supabase URL",
+    );
+  }
+
+  if (!url || !anonKey || !serviceRoleKey) {
     return null;
   }
 

@@ -168,6 +168,110 @@ test("shows the launch dashboard in Japanese with actionable sections", async ({
   });
 });
 
+test("explains a watch caused only by a recent reentry surge", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.route("**/api/admin/capabilities", async (route) => {
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        isAdmin: true,
+        testToolsEnabled: false,
+        stockAdminEnabled: false,
+      }),
+    });
+  });
+  await page.route("**/api/admin/analytics?period=*", async (route) => {
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...mockAnalyticsResponse,
+        operationalStatus: {
+          level: "watch",
+          unresolvedIncidents: 0,
+          affectedActors: 0,
+          freshIncidents: 0,
+          spreadIssueCount: 0,
+          latestAt: "2026-07-17T13:25:00.000Z",
+          expectedReentrySurge: {
+            events: 20,
+            actors: 4,
+            maxEventsPerActor: 7,
+            unidentifiedEvents: 2,
+            latestAt: "2026-07-17T13:25:00.000Z",
+            windowMinutes: 60,
+          },
+        },
+      }),
+    });
+  });
+
+  await page.goto("/admin/analytics");
+
+  const statusPanel = page.locator(
+    'section[aria-labelledby="operational-status-title"]',
+  );
+  await expect(
+    statusPanel.getByRole("heading", {
+      name: "完了後の再入場ガードが急増しています",
+    }),
+  ).toBeVisible();
+  await expect(statusPanel.getByText(/未解決はありませんが、直近60分/)).toBeVisible();
+  await expect(
+    statusPanel.getByText("未解決なし・再入場急増なし"),
+  ).toBeVisible();
+  await expect(
+    statusPanel.getByText(
+      "完了後の再入場ガード: 20件 / 4 ID（IDなし 2件）・最多 7件/ID",
+    ),
+  ).toBeVisible();
+  await expect(
+    statusPanel.getByRole("heading", { name: "過去の未解決だけが残っています" }),
+  ).toHaveCount(0);
+  const latestLabel = statusPanel.locator("dt", { hasText: "最新" });
+  await expect(latestLabel).toBeVisible();
+  await expect(
+    latestLabel.locator("xpath=following-sibling::dd"),
+  ).toHaveText("07/17 22:25");
+});
+
+test("warns when event rows or internal identity rows are incomplete", async ({
+  page,
+}) => {
+  await page.route("**/api/admin/capabilities", async (route) => {
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        isAdmin: true,
+        testToolsEnabled: false,
+        stockAdminEnabled: false,
+      }),
+    });
+  });
+  await page.route("**/api/admin/analytics?period=*", async (route) => {
+    await route.fulfill({
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...mockAnalyticsResponse,
+        eventLimitReached: true,
+        internalIdentityLimitReached: true,
+      }),
+    });
+  });
+
+  await page.goto("/admin/analytics");
+
+  await expect(
+    page.getByText("20,000件の取得上限に達しています。この期間の数字は一部です。"),
+  ).toBeVisible();
+  await expect(
+    page.getByText(
+      "管理者端末の識別に使う記録が20,000件を超えています。公開側と管理者側の振り分けは一部不完全です。",
+    ),
+  ).toBeVisible();
+});
+
 test("offers a one-time Google login on the desktop admin page", async ({
   page,
 }) => {
@@ -246,6 +350,7 @@ const mockAnalyticsResponse = {
   },
   totalEvents: 48,
   eventLimitReached: false,
+  internalIdentityLimitReached: false,
   overview: [
     metric("intro", "オンボを見た", 10),
     metric("first_photo", "最初の写真を保存した", 8),
@@ -557,6 +662,7 @@ const mockAnalyticsResponse = {
     freshIncidents: 1,
     spreadIssueCount: 0,
     latestAt: "2026-07-17T13:20:00.000Z",
+    expectedReentrySurge: null,
   },
   errorSummary: [
     {

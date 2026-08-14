@@ -62,6 +62,7 @@ type AnalyticsResponse = {
   range: { from: string; to: string };
   totalEvents: number;
   eventLimitReached: boolean;
+  internalIdentityLimitReached: boolean;
   overview: Metric[];
   funnel: FunnelStep[];
   newOnboardingFunnel: FunnelStep[];
@@ -106,6 +107,14 @@ type AnalyticsResponse = {
     freshIncidents: number;
     spreadIssueCount: number;
     latestAt: string | null;
+    expectedReentrySurge: {
+      events: number;
+      actors: number;
+      maxEventsPerActor: number;
+      unidentifiedEvents: number;
+      latestAt: string | null;
+      windowMinutes: number;
+    } | null;
   };
   errorSummary: Array<{
     eventName: string;
@@ -391,6 +400,11 @@ export default function AdminAnalyticsClient() {
           {data.eventLimitReached ? (
             <Notice tone="warning">
               20,000件の取得上限に達しています。この期間の数字は一部です。
+            </Notice>
+          ) : null}
+          {data.internalIdentityLimitReached ? (
+            <Notice tone="warning">
+              管理者端末の識別に使う記録が20,000件を超えています。公開側と管理者側の振り分けは一部不完全です。
             </Notice>
           ) : null}
           <OperationalStatusPanel status={data.operationalStatus} />
@@ -767,6 +781,7 @@ function OperationalStatusPanel({
 }: {
   status: AnalyticsResponse["operationalStatus"];
 }) {
+  const reentrySurge = status.expectedReentrySurge;
   const content =
     status.level === "action"
       ? {
@@ -774,7 +789,19 @@ function OperationalStatusPanel({
           title: "新しい未解決があります",
           body: `直近30分の未解決が ${status.freshIncidents} 件あります。下の一覧で対象IDの後続に、到着や成功の記録があるか確認してください。`,
         }
-      : status.level === "watch"
+      : status.level === "watch" && reentrySurge && status.unresolvedIncidents > 0
+        ? {
+            eyebrow: "黄・経過観察",
+            title: "再入場ガードの急増と過去の未解決を監視",
+            body: `直近${reentrySurge.windowMinutes}分の完了後再入場ガードが ${reentrySurge.events} 件あり、過去の未解決も ${status.unresolvedIncidents} 件残っています。新しい未解決への波及がないか確認してください。`,
+          }
+        : status.level === "watch" && reentrySurge
+          ? {
+              eyebrow: "黄・経過観察",
+              title: "完了後の再入場ガードが急増しています",
+              body: `未解決はありませんが、直近${reentrySurge.windowMinutes}分に再入場ガードが ${reentrySurge.events} 件ありました。導線ループや戻り先の問題がないか確認してください。`,
+            }
+          : status.level === "watch"
         ? {
             eyebrow: "黄・経過観察",
             title: "過去の未解決だけが残っています",
@@ -808,6 +835,15 @@ function OperationalStatusPanel({
             60分以内に同じ失敗が2 ID以上へ広がっています。
           </p>
         ) : null}
+        {reentrySurge ? (
+          <p style={styles.operationalSurge}>
+            完了後の再入場ガード: {reentrySurge.events}件 / {reentrySurge.actors} ID
+            {reentrySurge.unidentifiedEvents > 0
+              ? `（IDなし ${reentrySurge.unidentifiedEvents}件）`
+              : ""}
+            ・最多 {reentrySurge.maxEventsPerActor}件/ID
+          </p>
+        ) : null}
       </div>
       <dl style={styles.operationalCounts}>
         <div style={styles.operationalCountRow}>
@@ -825,8 +861,8 @@ function OperationalStatusPanel({
       </dl>
       <div style={styles.decisionGuide} aria-label="色の判断基準">
         <span><b style={styles.guideRed}>赤</b> 直近30分の未解決、または60分で同じ失敗が2 ID以上</span>
-        <span><b style={styles.guideYellow}>黄</b> 30分より前の未解決だけ</span>
-        <span><b style={styles.guideGreen}>緑</b> 未解決なし</span>
+        <span><b style={styles.guideYellow}>黄</b> 30分より前の未解決、または完了後の再入場ガード急増</span>
+        <span><b style={styles.guideGreen}>緑</b> 未解決なし・再入場急増なし</span>
       </div>
     </section>
   );
@@ -925,6 +961,7 @@ function buildCodexAnalyticsExport(data: AnalyticsResponse) {
     range: data.range,
     totalEvents: data.totalEvents,
     eventLimitReached: data.eventLimitReached,
+    internalIdentityLimitReached: data.internalIdentityLimitReached,
     diagnosticEventsExcluded: data.diagnosticEventsExcluded,
     audienceCounts: data.audienceCounts,
     operationalStatus: data.operationalStatus,
@@ -1593,6 +1630,12 @@ const styles = {
   operationalSpread: {
     margin: "8px 0 0",
     color: "#84352e",
+    fontSize: 13,
+    fontWeight: 600,
+  },
+  operationalSurge: {
+    margin: "8px 0 0",
+    color: "#72551f",
     fontSize: 13,
     fontWeight: 600,
   },
