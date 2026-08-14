@@ -27,6 +27,7 @@ import {
 import {
   clearEveningDeliveryTargetForPhoto,
   getEveningDeliveryCompletionCopy,
+  getEveningDeliveryReservationResultCopy,
   getJstDateKey,
   recordOnboardingEveningDeliveryTarget,
 } from "../../lib/home/eveningDelivery";
@@ -183,6 +184,10 @@ export function OnboardingFlow() {
   const [hasResolvedOnboardingProgress, setHasResolvedOnboardingProgress] =
     useState(false);
   const [isOpeningEnvelope, setIsOpeningEnvelope] = useState(false);
+  const [nextDeliveryDateKey, setNextDeliveryDateKey] = useState<string | null>(
+    null,
+  );
+  const [deliveryCopyNow, setDeliveryCopyNow] = useState(() => Date.now());
   const [isRetryingDelivery, setIsRetryingDelivery] = useState(false);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [isContinuing, setIsContinuing] = useState(false);
@@ -234,6 +239,47 @@ export function OnboardingFlow() {
   const previewDeliveryPhoto =
     deliveredPhotos.find((photo) => photo.id === previewDeliveryPhotoId) ??
     null;
+  const nextDeliveryAvailabilityCopy = nextDeliveryDateKey
+    ? (getEveningDeliveryReservationResultCopy(
+        nextDeliveryDateKey,
+        deliveryCopyNow,
+      ) ?? "")
+    : "";
+
+  useEffect(() => {
+    let timeoutId: number | null = null;
+
+    function refreshDeliveryCopyClock() {
+      setDeliveryCopyNow(Date.now());
+    }
+
+    function scheduleDeliveryCopyClockRefresh() {
+      const now = Date.now();
+      const intervalMs = 30_000;
+      const delay = intervalMs - (now % intervalMs);
+      timeoutId = window.setTimeout(() => {
+        refreshDeliveryCopyClock();
+        scheduleDeliveryCopyClockRefresh();
+      }, delay || intervalMs);
+    }
+
+    scheduleDeliveryCopyClockRefresh();
+    window.addEventListener("focus", refreshDeliveryCopyClock);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        refreshDeliveryCopyClock();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
+      window.removeEventListener("focus", refreshDeliveryCopyClock);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
 
   useEffect(() => {
     resetDeliveredPhotoAspect();
@@ -340,6 +386,7 @@ export function OnboardingFlow() {
     };
 
     if (!target) {
+      setNextDeliveryDateKey(null);
       trackProductEvent(
         trigger === "initial"
           ? "evening_delivery_reservation_failed"
@@ -356,10 +403,12 @@ export function OnboardingFlow() {
     }
 
     if (target.outcome === "already_reserved") {
+      setNextDeliveryDateKey(target.dateKey);
       return target;
     }
 
     if (target.outcome === "existing_target_preserved") {
+      setNextDeliveryDateKey(target.dateKey);
       trackProductEvent(
         "evening_delivery_reservation_skipped",
         {
@@ -373,6 +422,7 @@ export function OnboardingFlow() {
     }
 
     if (target.outcome === "reserved") {
+      setNextDeliveryDateKey(target.dateKey);
       trackProductEvent(
         "evening_delivery_reserved",
         {
@@ -385,6 +435,7 @@ export function OnboardingFlow() {
       return target;
     }
 
+    setNextDeliveryDateKey(null);
     trackProductEvent(
       "evening_delivery_reservation_failed",
       {
@@ -563,6 +614,33 @@ export function OnboardingFlow() {
     setIsOpeningEnvelope(false);
     isOpeningEnvelopeRef.current = false;
   }, [state]);
+
+  const fourChoiceHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const deliveredHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const shouldFocusFourChoiceHeading =
+    hasOnboardingPhotoChoice &&
+    !isDeliveredPhotoKept &&
+    (state === "choice" || state === "delivered");
+  const shouldFocusDeliveredHeading =
+    state === "delivered" &&
+    Boolean(deliveredPhoto) &&
+    (!hasOnboardingPhotoChoice || isDeliveredPhotoKept);
+
+  useEffect(() => {
+    if (shouldFocusFourChoiceHeading) {
+      fourChoiceHeadingRef.current?.focus();
+      return;
+    }
+
+    if (shouldFocusDeliveredHeading) {
+      deliveredHeadingRef.current?.focus();
+    }
+  }, [
+    deliveredPhoto?.id,
+    deliveryBundleId,
+    shouldFocusDeliveredHeading,
+    shouldFocusFourChoiceHeading,
+  ]);
 
   useEffect(() => {
     revealStartedAtRef.current = null;
@@ -2666,11 +2744,18 @@ export function OnboardingFlow() {
           0% { opacity: 0; }
           100% { opacity: 1; }
         }
+        [data-testid="onboarding-envelope-open"]:focus-visible {
+          outline: 2px solid color-mix(in srgb, var(--seal) 64%, transparent);
+          outline-offset: 4px;
+        }
         @media (prefers-reduced-motion: reduce) {
-          [data-onboarding-choice-card="true"],
-          [data-onboarding-kuji-cat-card="true"],
-          [data-onboarding-intro="true"] > * {
+          [data-testid="onboarding-layout-container"],
+          [data-testid="onboarding-layout-container"] *,
+          [data-testid="onboarding-layout-container"] *::before,
+          [data-testid="onboarding-layout-container"] *::after {
             animation: none !important;
+            scroll-behavior: auto !important;
+            transition: none !important;
           }
         }
         [data-onboarding-intro="true"] > * {
@@ -3055,7 +3140,13 @@ export function OnboardingFlow() {
         ) : null}
 
         {state === "envelope" && deliveredPhoto ? (
-          <section style={styles.result} aria-label="ねこだよりがとどいています">
+          <section
+            style={styles.result}
+            aria-labelledby="onboarding-envelope-heading"
+          >
+            <h2 id="onboarding-envelope-heading" style={styles.srOnly}>
+              ねこだよりが とどきました
+            </h2>
             <OnboardingEnvelopeArt />
             <span style={styles.deliveryPhotoPreload} aria-hidden="true">
               <PhotoTile
@@ -3068,17 +3159,36 @@ export function OnboardingFlow() {
                 onError={handleRevealPhotoError}
               />
             </span>
-            <h2 style={styles.subTitle}>
+            <p style={styles.subTitle} aria-hidden="true">
               ねこだよりが
               <br />
               とどきました
-            </h2>
+            </p>
+            {nextDeliveryAvailabilityCopy ? (
+              <p
+                id="onboarding-envelope-next-delivery"
+                style={styles.resultText}
+                data-testid="onboarding-next-delivery-copy"
+              >
+                {nextDeliveryAvailabilityCopy}
+              </p>
+            ) : null}
             <button
               type="button"
               data-testid="onboarding-envelope-open"
               onClick={handleOpenEnvelope}
-              disabled={isOpeningEnvelope}
+              aria-disabled={isOpeningEnvelope}
               aria-busy={isOpeningEnvelope}
+              aria-label={
+                isOpeningEnvelope
+                  ? "ねこだよりを ひらいています"
+                  : "ねこだよりを ひらく"
+              }
+              aria-describedby={
+                nextDeliveryAvailabilityCopy
+                  ? "onboarding-envelope-next-delivery"
+                  : undefined
+              }
               style={{
                 ...styles.deliveryEnvelopeButton,
                 ...(isOpeningEnvelope ? styles.deliveryEnvelopeButtonBusy : {}),
@@ -3114,8 +3224,10 @@ export function OnboardingFlow() {
                 </p>
               ) : null}
               <div style={styles.onboardingDeliveredMasthead}>
-                <p
+                <h2
                   id="onboarding-delivered-title"
+                  ref={fourChoiceHeadingRef}
+                  tabIndex={-1}
                   style={
                     isChoiceFirstSurface || isPhotoFirstChoice
                       ? styles.onboardingChoiceTitle
@@ -3125,7 +3237,7 @@ export function OnboardingFlow() {
                   {isChoiceFirstSurface || isPhotoFirstChoice
                     ? "気になるのは、どの子？"
                     : "保存する猫を選んでください"}
-                </p>
+                </h2>
                 <span
                   style={styles.onboardingDeliveredMastheadRule}
                   aria-hidden="true"
@@ -3405,15 +3517,21 @@ export function OnboardingFlow() {
         (!hasOnboardingPhotoChoice || isDeliveredPhotoKept) ? (
           <section
             style={{ ...styles.result, ...styles.deliveredResult }}
-            aria-label={
-              isPhotoFirstChoiceCompleted
-                ? "ねこくじが完了しました"
-                : "ねこだより"
-            }
+            aria-labelledby="onboarding-delivered-result-heading"
             data-onboarding-result={
               isPhotoFirstChoiceCompleted ? "true" : undefined
             }
           >
+            <h2
+              id="onboarding-delivered-result-heading"
+              ref={deliveredHeadingRef}
+              tabIndex={-1}
+              style={styles.srOnly}
+            >
+              {isPhotoFirstChoiceCompleted
+                ? "ねこくじが 完了しました"
+                : "ねこだよりを ひらきました"}
+            </h2>
             {isPhotoFirstChoiceCompleted && selectedPhotoSrc ? (
               <>
                 <h2
@@ -3467,6 +3585,14 @@ export function OnboardingFlow() {
                     </p>
                   </div>
                 </div>
+                {nextDeliveryAvailabilityCopy ? (
+                  <p
+                    style={styles.resultText}
+                    data-testid="onboarding-next-delivery-copy"
+                  >
+                    {nextDeliveryAvailabilityCopy}
+                  </p>
+                ) : null}
                 <div style={styles.onboardingCompletionActions}>
                   <AppButton
                     type="button"
@@ -3575,6 +3701,14 @@ export function OnboardingFlow() {
                     )}
                   </p>
                 </div>
+                {nextDeliveryAvailabilityCopy ? (
+                  <p
+                    style={styles.resultText}
+                    data-testid="onboarding-next-delivery-copy"
+                  >
+                    {nextDeliveryAvailabilityCopy}
+                  </p>
+                ) : null}
                 <AppButton
                   type="button"
                   onClick={
@@ -4440,6 +4574,17 @@ function getExchangePhotoFallbackSrcs(photo: ExchangePhoto) {
 const UI_FONT = "var(--font-ui)";
 
 const styles = {
+  srOnly: {
+    position: "absolute",
+    width: 1,
+    height: 1,
+    margin: -1,
+    padding: 0,
+    overflow: "hidden",
+    clip: "rect(0 0 0 0)",
+    whiteSpace: "nowrap",
+    border: 0,
+  },
   page: {
     position: "relative",
     width: "100%",

@@ -3,6 +3,8 @@ import { expect, test } from "@playwright/test";
 import {
   autoOpenExpiredEveningDeliveries,
   buildEveningHomeState,
+  getEveningDeliveryReservationResultCopy,
+  getEveningDeliverySavePromptCopy,
   getEveningDeliveryTargetDateKey,
   getPendingEveningDeliveryDay,
   getUnresolvedEveningDeliveryChoiceDay,
@@ -607,6 +609,86 @@ function createOnboardingPhoto(createdAt: number): OwnSleepingPhoto {
     captureContext: "onboarding",
   };
 }
+
+test.describe("reservation result copy", () => {
+  test("derives the save prompt from the same target date as a new record", () => {
+    const cases = [
+      {
+        now: Date.parse("2026-07-10T20:00:00+09:00"),
+        existingWaitingDateKey: "2026-07-10",
+        expectedTargetDateKey: "2026-07-11",
+        expectedCopy:
+          "保存すると、あしたの よる8時以降に このアプリをひらくと ねこだよりが とどきます。",
+      },
+      {
+        now: Date.parse("2026-07-11T00:30:00+09:00"),
+        existingWaitingDateKey: "2026-07-10",
+        expectedTargetDateKey: "2026-07-11",
+        expectedCopy:
+          "保存すると、きょうの よる8時以降に このアプリをひらくと ねこだよりが とどきます。",
+      },
+    ] as const;
+
+    for (const scenario of cases) {
+      const actualTargetDateKey = getEveningDeliveryTargetDateKey(scenario.now);
+
+      expect(actualTargetDateKey).not.toBe(scenario.existingWaitingDateKey);
+      expect(actualTargetDateKey).toBe(scenario.expectedTargetDateKey);
+      expect(
+        getEveningDeliverySavePromptCopy(actualTargetDateKey, scenario.now),
+      ).toBe(scenario.expectedCopy);
+    }
+  });
+
+  test("keeps the confirmed delivery day pinned across 20時", () => {
+    expect(
+      getEveningDeliveryReservationResultCopy(
+        "2026-07-10",
+        Date.parse("2026-07-10T20:00:05+09:00"),
+      ),
+    ).toBe(
+      "つぎの ねこだよりは、きょうの よる8時以降に このアプリをひらくと とどきます。",
+    );
+    expect(
+      getEveningDeliveryReservationResultCopy(
+        "2026-07-11",
+        Date.parse("2026-07-10T19:59:59+09:00"),
+      ),
+    ).toBe(
+      "つぎの ねこだよりは、あしたの よる8時以降に このアプリをひらくと とどきます。",
+    );
+  });
+
+  test("uses due-now copy for a 19:59 reservation reopened from 00:00 through 04:59", () => {
+    const reservedAt = Date.parse("2026-07-10T19:59:59+09:00");
+    const dateKey = getEveningDeliveryTargetDateKey(reservedAt);
+
+    expect(dateKey).toBe("2026-07-10");
+    for (const reopenedAt of [
+      "2026-07-11T00:00:00+09:00",
+      "2026-07-11T04:59:59+09:00",
+    ]) {
+      expect(
+        getEveningDeliveryReservationResultCopy(
+          dateKey,
+          Date.parse(reopenedAt),
+        ),
+      ).toBe("つぎの ねこだよりは、いま このアプリで ひらけます。");
+    }
+
+    for (const expiredAt of [
+      "2026-07-11T05:00:00+09:00",
+      "2026-07-11T05:00:01+09:00",
+    ]) {
+      expect(
+        getEveningDeliveryReservationResultCopy(
+          dateKey,
+          Date.parse(expiredAt),
+        ),
+      ).toBeNull();
+    }
+  });
+});
 
 function seedTarget() {
   expect(

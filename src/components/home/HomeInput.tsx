@@ -81,6 +81,9 @@ import {
   getSystemOpenedEveningDeliveryNotice,
   getJstDateKey,
   isFirstEveningDelivery,
+  getEveningDeliveryReservationResultCopy,
+  getEveningDeliverySavePromptCopy,
+  getEveningDeliveryTargetDateKey,
   isTodaySleepingCounterVisible,
   markEveningDeliveryKept,
   readEveningDeliveryStore,
@@ -310,9 +313,10 @@ type PendingExchangeSharePhoto = {
   sourceFile: File;
 };
 
-type ExchangeShareSaveResult = "saved" | "partial" | "failed";
-
-const EXCHANGE_SHARE_SAVE_CONFIRMATION_MS = 520;
+type ExchangeShareSaveResult = {
+  outcome: "saved" | "partial" | "failed";
+  savedDeliveryDateKey?: string;
+};
 
 type SleepingPhotoSource = "camera" | "library";
 
@@ -2640,7 +2644,7 @@ export function HomeInput({
     photo: PendingExchangeSharePhoto,
   ): Promise<ExchangeShareSaveResult> {
     const targetCatId = pendingExchangeCatId ?? activeCatId;
-    if (!targetCatId) return "failed";
+    if (!targetCatId) return { outcome: "failed" };
 
     saveStoredExchangeShareCatSelection(targetCatId);
     const ownPhoto = await saveOwnSleepingPhotoWithCompressedFallback({
@@ -2658,7 +2662,7 @@ export function HomeInput({
 
     if (!ownPhoto) {
       showToast(PHOTO_SAVE_FAILURE_MESSAGE);
-      return "failed";
+      return { outcome: "failed" };
     }
     void queueOriginalPhotoPreservation({
       file: photo.sourceFile,
@@ -2675,6 +2679,9 @@ export function HomeInput({
       }
     });
     const deliveryTarget = recordEveningDeliveryTarget(ownPhoto);
+    const savedDeliveryDateKey = deliveryTarget.isExchangeTarget
+      ? deliveryTarget.dateKey
+      : undefined;
     setCollectionRefreshTick((value) => value + 1);
     setEveningRefreshTick((value) => value + 1);
 
@@ -2706,14 +2713,16 @@ export function HomeInput({
       },
       { localCatId: targetCatId },
     );
-    return deliveryTarget.targetSaveFailed ? "partial" : "saved";
+    return deliveryTarget.targetSaveFailed
+      ? { outcome: "partial" }
+      : { outcome: "saved", savedDeliveryDateKey };
   }
 
   async function handleKeepExchangeSharePhotoPrivate(
     photo: PendingExchangeSharePhoto,
   ): Promise<ExchangeShareSaveResult> {
     const targetCatId = pendingExchangeCatId ?? activeCatId;
-    if (!targetCatId) return "failed";
+    if (!targetCatId) return { outcome: "failed" };
 
     saveStoredExchangeShareCatSelection(targetCatId);
     const ownPhoto = await saveOwnSleepingPhotoWithCompressedFallback({
@@ -2731,7 +2740,7 @@ export function HomeInput({
 
     if (!ownPhoto) {
       showToast(PHOTO_SAVE_FAILURE_MESSAGE);
-      return "failed";
+      return { outcome: "failed" };
     }
     void queueOriginalPhotoPreservation({
       file: photo.sourceFile,
@@ -2752,7 +2761,7 @@ export function HomeInput({
       },
       { localCatId: targetCatId },
     );
-    return "saved";
+    return { outcome: "saved" };
   }
 
   const sleepingPresenceCount = useSleepingPresenceCount();
@@ -2771,10 +2780,11 @@ export function HomeInput({
   });
   const canUsePendingPhotoAsDeliveryTarget =
     eveningHomeState.kind === "before" || eveningHomeState.kind === "waiting";
-  const pendingPhotoDeliveryCopy =
-    eveningHomeState.dateKey === getJstDateKey(homeNow)
-      ? "保存すると、よる8時ごろにねこだよりがとどきます。"
-      : "保存すると、あしたのよる8時ごろにねこだよりがとどきます。";
+  const pendingDeliveryDateKey = getEveningDeliveryTargetDateKey(homeNow);
+  const pendingPhotoDeliveryCopy = getEveningDeliverySavePromptCopy(
+    pendingDeliveryDateKey,
+    homeNow,
+  );
   const isHomeReady = isHomeClockReady && hasHydratedHomeState;
 
   return (
@@ -2915,6 +2925,7 @@ export function HomeInput({
           selectedCatId={pendingExchangeCatId ?? activeCatId}
           isExchangeTargetAvailable={canUsePendingPhotoAsDeliveryTarget}
           deliveryCopy={pendingPhotoDeliveryCopy}
+          deliveryNow={homeNow}
           onCatSelect={handlePendingExchangeCatSelect}
           onModeChange={(mode) => {
             trackProductEvent(
@@ -2922,7 +2933,7 @@ export function HomeInput({
               {
                 mode,
                 delivery_available: canUsePendingPhotoAsDeliveryTarget,
-                delivery_date_key: eveningHomeState.dateKey,
+                delivery_date_key: pendingDeliveryDateKey,
               },
               { localCatId: pendingExchangeCatId ?? activeCatId },
             );
@@ -5165,6 +5176,7 @@ function ExchangeSharePermissionSheet({
   selectedCatId,
   isExchangeTargetAvailable,
   deliveryCopy,
+  deliveryNow,
   onCatSelect,
   onModeChange,
   onConfirm,
@@ -5177,6 +5189,7 @@ function ExchangeSharePermissionSheet({
   selectedCatId: string | null;
   isExchangeTargetAvailable: boolean;
   deliveryCopy: string;
+  deliveryNow: number;
   onCatSelect: (catId: string) => void;
   onModeChange: (mode: "shared" | "private") => void;
   onConfirm: () => Promise<ExchangeShareSaveResult>;
@@ -5189,16 +5202,25 @@ function ExchangeSharePermissionSheet({
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">(
     "idle",
   );
-  const closeTimerRef = useRef<number | null>(null);
+  const [savedDeliveryDateKey, setSavedDeliveryDateKey] = useState<
+    string | null
+  >(null);
   const isMountedRef = useRef(true);
   const isPrivate = mode === "private" || !isExchangeTargetAvailable;
   const selectedCatProfile =
     catProfiles.find((profile) => profile.id === selectedCatId) ??
     catProfiles[0] ??
     null;
+  const savedBaseCopy = `${selectedCatProfile ? `${getCatName(selectedCatProfile)}の写真` : "写真"}を保存しました。`;
+  const savedDeliveryCopy = savedDeliveryDateKey
+    ? getEveningDeliveryReservationResultCopy(
+        savedDeliveryDateKey,
+        deliveryNow,
+      )
+    : null;
   const statusCopy =
     saveState === "saved"
-      ? `${selectedCatProfile ? `${getCatName(selectedCatProfile)}の写真` : "写真"}を保存しました。`
+      ? `${savedBaseCopy}${savedDeliveryCopy ?? ""}`
       : isPrivate
         ? "「うちのこ」だけに残します。ほかの人にはとどきません。"
         : deliveryCopy;
@@ -5211,9 +5233,6 @@ function ExchangeSharePermissionSheet({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-      }
     };
   }, []);
 
@@ -5228,22 +5247,22 @@ function ExchangeSharePermissionSheet({
 
     setSaveState("saving");
     try {
-      const result = await (isPrivate ? onPrivate() : onConfirm());
+      const wasPrivateSave = isPrivate;
+      const result = await (wasPrivateSave ? onPrivate() : onConfirm());
       if (!isMountedRef.current) return;
-      if (result === "failed") {
+      if (result.outcome === "failed") {
         setSaveState("idle");
         return;
       }
-      if (result === "partial") {
+      if (result.outcome === "partial") {
         onClose();
         return;
       }
 
-      setSaveState("saved");
-      closeTimerRef.current = window.setTimeout(
-        onClose,
-        EXCHANGE_SHARE_SAVE_CONFIRMATION_MS,
+      setSavedDeliveryDateKey(
+        !wasPrivateSave ? (result.savedDeliveryDateKey ?? null) : null,
       );
+      setSaveState("saved");
     } catch {
       if (!isMountedRef.current) return;
       onSaveError();
@@ -5260,7 +5279,7 @@ function ExchangeSharePermissionSheet({
       onClose={onClose}
       style={styles.exchangeSheetFrame}
       footer={
-        <div style={styles.exchangeActions} aria-live="polite">
+        <div style={styles.exchangeActions}>
           <AppButton
             type="button"
             variant="primary"
@@ -5270,14 +5289,14 @@ function ExchangeSharePermissionSheet({
               ...(saveState === "saved" ? styles.exchangeKeepButtonSaved : {}),
               opacity: 1,
             }}
-            onClick={handleSave}
+            onClick={saveState === "saved" ? onClose : handleSave}
             loading={saveState === "saving"}
             loadingLabel="保存しています"
-            disabled={saveState !== "idle"}
+            disabled={saveState === "saving"}
             data-testid="exchange-share-submit"
             data-save-state={saveState}
           >
-            {saveState === "saved" ? "保存しました" : submitLabel}
+            {saveState === "saved" ? "閉じる" : submitLabel}
           </AppButton>
         </div>
       }
@@ -5302,7 +5321,13 @@ function ExchangeSharePermissionSheet({
             <span style={styles.exchangeShareSummaryIcon} aria-hidden="true">
               <AppIcon name={isPrivate ? "lock" : "mail"} size={17} />
             </span>
-            <p style={styles.exchangeLead} data-testid="exchange-share-status">
+            <p
+              style={styles.exchangeLead}
+              data-testid="exchange-share-status"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >
               {statusCopy}
             </p>
           </div>

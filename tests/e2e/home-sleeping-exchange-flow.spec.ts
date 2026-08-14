@@ -43,7 +43,14 @@ async function waitForOwnSleepingPhotoCount(page: Page, minCount: number) {
 async function confirmSleepingPhotoShare(page: Page) {
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
-  await dialog.locator("button").last().click();
+  const submit = page.getByTestId("exchange-share-submit");
+  await submit.click();
+  await expect(submit).toHaveAttribute("data-save-state", "saved");
+  await expect(page.getByTestId("exchange-share-status")).toContainText(
+    "を保存しました。",
+  );
+  await expect(submit).toHaveText("閉じる");
+  await submit.click();
 }
 
 function readEveningTargetOwnPhotoId(page: Page, dateKey: string) {
@@ -143,7 +150,9 @@ test.describe("home sleeping exchange flow", () => {
     await expect(
       page
         .getByRole("dialog")
-        .getByText("保存すると、あしたのよる8時ごろにねこだよりがとどきます。"),
+        .getByText(
+          "保存すると、あしたの よる8時以降に このアプリをひらくと ねこだよりが とどきます。",
+        ),
     ).toBeVisible();
     await confirmSleepingPhotoShare(page);
 
@@ -159,6 +168,80 @@ test.describe("home sleeping exchange flow", () => {
       "あしたのよる8時ごろ、ねこだよりがとどきます",
     );
   });
+
+  for (const scenario of [
+    {
+      label: "20時以降",
+      now: Date.parse("2026-06-10T20:05:00+09:00"),
+      waitingDateKey: "2026-06-10",
+      expectedCopy:
+        "保存すると、あしたの よる8時以降に このアプリをひらくと ねこだよりが とどきます。",
+    },
+    {
+      label: "翌日0時台",
+      now: Date.parse("2026-06-11T00:30:00+09:00"),
+      waitingDateKey: "2026-06-10",
+      expectedCopy:
+        "保存すると、きょうの よる8時以降に このアプリをひらくと ねこだよりが とどきます。",
+    },
+  ] as const) {
+    test(`uses the new record target in save copy with an existing waiting delivery at ${scenario.label}`, async ({
+      page,
+    }) => {
+      await seedHomeWithExistingWaitingTarget(page, scenario);
+      await page.route("**/rest/v1/product_analytics_events*", async (route) => {
+        await route.fulfill({
+          contentType: "application/json",
+          status: 500,
+          body: JSON.stringify({ error: "keep analytics queued for assertions" }),
+        });
+      });
+
+      await page.goto("/home");
+      await page.waitForLoadState("networkidle");
+      await expect(page.getByTestId("home-retake-action")).toBeVisible();
+      await page.getByTestId("home-retake-action").click();
+      await page.getByTestId("home-sleeping-source-camera").click();
+      await page.locator('input[type="file"]').last().setInputFiles({
+        name: `existing-waiting-${scenario.label}.png`,
+        mimeType: "image/png",
+        buffer: testUploadPng,
+      });
+
+      await expect(page.getByTestId("exchange-share-status")).toHaveText(
+        scenario.expectedCopy,
+      );
+      await page.getByTestId("exchange-share-mode-private").click();
+      await page.getByTestId("exchange-share-mode-shared").click();
+
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const events = JSON.parse(
+              window.localStorage.getItem("analytics_event_queue") ?? "[]",
+            ) as Array<{
+              name?: string;
+              properties?: Record<string, unknown>;
+            }>;
+
+            return events
+              .filter(
+                (event) =>
+                  event.name === "home_exchange_share_mode_selected",
+              )
+              .slice(-2)
+              .map((event) => ({
+                mode: event.properties?.mode,
+                deliveryDateKey: event.properties?.delivery_date_key,
+              }));
+          }),
+        )
+        .toEqual([
+          { mode: "private", deliveryDateKey: "2026-06-11" },
+          { mode: "shared", deliveryDateKey: "2026-06-11" },
+        ]);
+    });
+  }
 
   test("saves the taken photo, waits until evening, then opens the delivered pair", async ({
     page,
@@ -1001,6 +1084,7 @@ test.describe("home sleeping exchange flow", () => {
   test("updates the save sheet status when switching delivery mode", async ({
     page,
   }) => {
+    test.setTimeout(60_000);
     await page.setViewportSize({ width: 320, height: 568 });
     const beforeDelivery = Date.parse("2026-06-10T10:30:00.000Z");
 
@@ -1045,7 +1129,7 @@ test.describe("home sleeping exchange flow", () => {
       dialog.getByText("この写真をほかのおうちへ送りますか？"),
     ).toBeVisible();
     await expect(page.getByTestId("exchange-share-status")).toHaveText(
-      "保存すると、よる8時ごろにねこだよりがとどきます。",
+      "保存すると、きょうの よる8時以降に このアプリをひらくと ねこだよりが とどきます。",
     );
     await expect(page.getByTestId("exchange-share-submit")).toHaveText(
       "送って保存する",
@@ -1188,7 +1272,7 @@ test.describe("home sleeping exchange flow", () => {
 
     await page.getByTestId("exchange-share-mode-shared").click();
     await expect(page.getByTestId("exchange-share-status")).toHaveText(
-      "保存すると、よる8時ごろにねこだよりがとどきます。",
+      "保存すると、きょうの よる8時以降に このアプリをひらくと ねこだよりが とどきます。",
     );
     await expect(page.getByTestId("exchange-share-submit")).toHaveText(
       "送って保存する",
@@ -1208,12 +1292,54 @@ test.describe("home sleeping exchange flow", () => {
 
     await page.getByTestId("exchange-share-submit").click();
     await expect(page.getByTestId("exchange-share-submit")).toHaveText(
-      "保存しました",
+      "閉じる",
     );
     await expect(page.locator("[data-exchange-share-preview]")).toHaveAttribute(
       "data-save-state",
       "saved",
     );
+    await expect(page.getByTestId("exchange-share-status")).toContainText(
+      "つぎの ねこだよりは、きょうの よる8時以降に このアプリをひらくと とどきます。",
+    );
+    await page.evaluate(() => {
+      (window as typeof window & { __testNow?: number }).__testNow = Date.parse(
+        "2026-06-10T11:00:05.000Z",
+      );
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect(page.getByTestId("exchange-share-status")).toContainText(
+      "つぎの ねこだよりは、きょうの よる8時以降に このアプリをひらくと とどきます。",
+    );
+    await page.evaluate(() => {
+      (window as typeof window & { __testNow?: number }).__testNow = Date.parse(
+        "2026-06-10T15:00:05.000Z",
+      );
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect(page.getByTestId("exchange-share-status")).toContainText(
+      "つぎの ねこだよりは、いま このアプリで ひらけます。",
+    );
+    await page.evaluate(() => {
+      (window as typeof window & { __testNow?: number }).__testNow = Date.parse(
+        "2026-06-10T20:00:00.000Z",
+      );
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect(page.getByTestId("exchange-share-status")).toHaveText(
+      "status catの写真を保存しました。",
+    );
+    await page.waitForTimeout(2_700);
+    await expect(page.getByRole("dialog")).toBeVisible();
+    await expect(page.getByTestId("exchange-share-status")).toHaveAttribute(
+      "role",
+      "status",
+    );
+    await expect(page.getByTestId("exchange-share-status")).toHaveAttribute(
+      "aria-live",
+      "polite",
+    );
+    await page.getByTestId("exchange-share-submit").click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 
@@ -1372,6 +1498,8 @@ test.describe("home sleeping exchange flow", () => {
 
     await expect(page.getByRole("dialog")).toBeVisible();
     await page.getByTestId("exchange-share-mode-private").click();
+    await page.getByTestId("exchange-share-submit").click();
+    await expect(page.getByTestId("exchange-share-submit")).toHaveText("閉じる");
     await page.getByTestId("exchange-share-submit").click();
     await expect(
       page.getByText("「うちのこ」に自分だけで保存しました"),
@@ -2912,6 +3040,72 @@ test.describe("home sleeping exchange flow", () => {
     await expect(page.getByTestId("mainichi-board-photo-sent")).toHaveCount(2);
   });
 });
+
+async function seedHomeWithExistingWaitingTarget(
+  page: Page,
+  {
+    now,
+    waitingDateKey,
+  }: {
+    now: number;
+    waitingDateKey: string;
+  },
+) {
+  await page.addInitScript(
+    ({ nowValue, existingDateKey, photoSrc }) => {
+      (window as typeof window & { __testNow?: number }).__testNow = nowValue;
+      const originalDateNow = Date.now.bind(Date);
+      Date.now = () =>
+        (window as typeof window & { __testNow?: number }).__testNow ??
+        originalDateNow();
+      const catId = "existing-waiting-cat";
+      const ownPhoto = {
+        id: "existing-waiting-photo",
+        ownerCatId: catId,
+        catId,
+        src: photoSrc,
+        state: "sleeping",
+        visibility: "shared",
+        deliveryStatus: "available",
+        triggerLabel: "sleeping",
+        theme: "sleeping",
+        shared: true,
+        createdAt: nowValue - 60 * 60 * 1000,
+      };
+
+      window.localStorage.setItem("nyaruhodo_sleeping_safety_accepted", "1");
+      window.localStorage.setItem("active_cat_id", catId);
+      window.localStorage.setItem(
+        "cat_profiles",
+        JSON.stringify([
+          {
+            id: catId,
+            name: "むぎ",
+            createdAt: new Date(nowValue).toISOString(),
+            updatedAt: new Date(nowValue).toISOString(),
+          },
+        ]),
+      );
+      window.localStorage.setItem(
+        "nyaruhodo_exchange_own_sleeping_photos",
+        JSON.stringify([ownPhoto]),
+      );
+      window.localStorage.setItem(
+        "neteruneko_evening_delivery_days",
+        JSON.stringify({
+          [existingDateKey]: {
+            dateKey: existingDateKey,
+            targetOwnPhotoId: ownPhoto.id,
+            targetCatId: catId,
+            targetCapturedAt: ownPhoto.createdAt,
+            targetPhoto: ownPhoto,
+          },
+        }),
+      );
+    },
+    { nowValue: now, existingDateKey: waitingDateKey, photoSrc: deliveredDataUrl },
+  );
+}
 
 async function seedMissingEveningTarget(
   page: Page,
