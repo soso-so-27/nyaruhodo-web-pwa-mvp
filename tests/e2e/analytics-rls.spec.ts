@@ -248,12 +248,8 @@ async function expectBrowserCannotRead(
     .select("id")
     .in("id", ids);
 
-  if (error) {
-    expect(error.code).toBe("42501");
-    return;
-  }
-
-  expect(data).toEqual([]);
+  expect(error?.code).toBe("42501");
+  expect(data).toBeNull();
 }
 
 async function expectBrowserCannotMutate(

@@ -74,6 +74,16 @@ test("replaces every permissive analytics insert policy", () => {
 });
 
 test("keeps browser analytics strictly insert-only", () => {
+  const analyticsGrantStatements = Array.from(
+    sql.matchAll(/\bgrant\s+[^;]+;/g),
+    (match) => match[0],
+  );
+
+  assert.deepEqual(analyticsGrantStatements, [
+    "grant insert on public.product_analytics_events to anon, authenticated;",
+    "grant insert on public.app_events to anon, authenticated;",
+  ]);
+
   for (const table of ["product_analytics_events", "app_events"]) {
     assert.ok(
       sql.includes(
@@ -81,19 +91,9 @@ test("keeps browser analytics strictly insert-only", () => {
       ),
       `missing browser privilege reset for ${table}`,
     );
-    assert.ok(
-      sql.includes(`grant insert on public.${table} to anon, authenticated;`),
-      `missing INSERT grant for ${table}`,
-    );
-    assert.ok(
-      !sql.includes(`grant select (id) on public.${table}`),
-      `browser must not receive SELECT(id) for ${table}`,
-    );
   }
 
   assert.doesNotMatch(sql, /create policy .* for select/);
-  assert.doesNotMatch(sql, /grant update/);
-  assert.doesNotMatch(sql, /grant delete/);
 });
 
 function readCreatePolicyStatement(name) {

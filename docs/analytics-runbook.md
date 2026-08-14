@@ -77,13 +77,16 @@
 
 1. `npm run test:analytics-rls` が通る
 2. ローカルSupabase上で `npm run test:analytics-rls:db` が通る
-3. 本番の `pg_policies` を読み取り専用で確認し、両analytics tableのINSERT
+3. 本番の `pg_policies` とtable権限を読み取り専用で確認し、両analytics tableのINSERT
    policyがanon/authenticated各1本だけで、`WITH CHECK (true)` や別名の
    permissive policyがないことを確認する
-4. anonの`user_id=null`、authenticatedのnull/自分IDは成功し、anonの非null、
+4. ローカルSupabaseのE2Eで、anonの`user_id=null`、authenticatedのnull/自分IDは成功し、anonの非null、
    authenticatedの他人IDは拒否されることを確認する
-5. browserにはINSERT以外（SELECT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER）の
+5. ローカルSupabaseの静的契約テストとE2Eで、browserにはINSERT以外（SELECT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER）の
    table権限がなく、service roleの集計・削除は継続する
+
+本番では検証用イベントのINSERT・UPDATE・DELETEを行わない。policyと権限の
+catalog確認、および既存管理集計の読み取りだけで確認する。
 
 browser writerは`upsert`を使わない。通常のbatch INSERTを行い、主キー重複時だけ
 1行ずつ再INSERTする。単行の`23505`かつ対象tableの`*_pkey`だけを送信済みとして
