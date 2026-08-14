@@ -2293,3 +2293,38 @@ localStorageとIndexedDBの両方が一時的に書けない場合も、その�
 - 共有相手と状況に応じて、利用者自身が渡す範囲を決められるようにするため
 - 一時的な連絡事項を原本へ混ぜず、それでも共有時の実用性を補えるようにするため
 - 公開リンクを作らず、送信前の明示的な選択と全文確認で誤共有を減らすため
+
+## 2026-08-13
+
+# 公開analytics INSERTでは認証IDのなりすましを許可しない
+
+## 判断
+
+`product_analytics_events` と `app_events` は当面browserからのINSERTを維持するが、
+anon roleは `user_id is null` の行だけを許可する。authenticated roleは、既存の
+匿名計測との後方互換性のため `user_id is null`、または
+`user_id = auth.uid()` の行だけを許可する。他人の認証IDを付けた行は拒否する。
+
+browserにはINSERT以外のtable権限を許可しない。冪等な再送は通常INSERTを使い、
+batchが主キー重複になった場合だけ1行ずつ再試行する。その1行の`id`主キー重複だけを
+保存済みとして扱い、他のエラーではqueueを残す。管理集計とアカウント削除は
+service roleで継続する。
+
+送信queueは両tableで同じUUIDを使う。管理dashboardの正本である`app_events`を先に
+保存し、互換用`product_analytics_events`を後に保存する。認証sessionを確認できない
+ときも`user_id=null`の行は送信し、認証ID付きの行だけを後の再試行へ残す。
+ログアウトやアカウント切替後に現在userと一致しない古い認証ID付き行は、別userへ
+付け替えずqueueから破棄する。
+
+## 理由
+
+- 公開clientが管理者など任意user_idを名乗り、internal除外やPMF集計を汚す経路を閉じるため
+- ログイン中も通常イベントはuser_idなしで記録する現在の計測契約を壊さないため
+- 一時障害と再送で重複やqueue詰まりを起こさず、dashboardの正本を優先するため
+- 過去イベントを別アカウントへ誤帰属させず、少量の計測欠落を選ぶため
+
+## 残る境界
+
+この判断は任意user_idの偽装を防ぐもので、任意anonymous ID、event名、metadata、
+大量送信までは防がない。最終形はserver ingestionで認証情報からuser_idを決め、
+event whitelist、payload上限、rate limitを適用してbrowserの直接INSERTを廃止する。

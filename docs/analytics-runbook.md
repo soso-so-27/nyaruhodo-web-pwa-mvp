@@ -1,6 +1,6 @@
 # Analytics Runbook
 
-更新日: 2026-08-01
+更新日: 2026-08-14
 
 ## 目的
 
@@ -66,3 +66,33 @@
 - リポジトリにリンク済みの本番SupabaseへCLI認証で接続し、接続情報はプロセス内だけで使う。リポジトリや一時ファイルへ保存しない。
 - スクリプトはローカルSupabaseを本番として読むことを既定で拒否する。
 - DB集計が使えない場合のみ、管理画面の構造化JSONを代替経路として使う。
+
+## Analytics RLSの適用確認
+
+`20260812112500_harden_analytics_event_user_id_rls.sql` は、公開clientからの
+`user_id` 偽装を防ぐ。適用は他のmigrationと同じくmigration-firstで行い、
+アプリコードを先に公開しない。
+
+適用前後に次を確認する。
+
+1. `npm run test:analytics-rls` が通る
+2. ローカルSupabase上で `npm run test:analytics-rls:db` が通る
+3. 本番の `pg_policies` を読み取り専用で確認し、両analytics tableのINSERT
+   policyがanon/authenticated各1本だけで、`WITH CHECK (true)` や別名の
+   permissive policyがないことを確認する
+4. anonの`user_id=null`、authenticatedのnull/自分IDは成功し、anonの非null、
+   authenticatedの他人IDは拒否されることを確認する
+5. browserにはINSERT以外（SELECT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER）の
+   table権限がなく、service roleの集計・削除は継続する
+
+browser writerは`upsert`を使わない。通常のbatch INSERTを行い、主キー重複時だけ
+1行ずつ再INSERTする。単行の`23505`かつ対象tableの`*_pkey`だけを送信済みとして
+扱う。batch全体の`23505`を成功扱いすると、新規行を含むstatement全体がrollback
+されているのにqueueから消してしまうため禁止する。browserへ`SELECT(id)`をgrant
+して重複回避する方式も採用しない。
+
+policy変更は過去の偽装行を修復しない。既存の`user_id`と`anonymous_id`の組は
+read-onlyで別途監査し、UPDATE/DELETEによるcleanupは明示承認を得た別工程にする。
+また、任意のanonymous ID・event内容・大量送信はこのRLSだけでは防げない。
+PMF判断の信頼境界をさらに上げる段階では、server ingestion、event whitelist、
+payload上限、rate limitへ移行し、browser table INSERTを廃止する。
