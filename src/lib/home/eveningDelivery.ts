@@ -1061,8 +1061,47 @@ export function getJstAutoOpenTime(dateKey: string) {
 
 export function getEveningDeliveryCompletionCopy(now = Date.now()) {
   return getEveningDeliveryTargetDateKey(now) === getJstDateKey(now)
-    ? "きょうの よる8時ごろ、ねこだよりが とどきます。"
-    : "あしたの よる8時ごろ、ねこだよりが とどきます。";
+    ? "きょうの よる8時以降に このアプリをひらくと、ねこだよりが とどきます。"
+    : "あしたの よる8時以降に このアプリをひらくと、ねこだよりが とどきます。";
+}
+
+export function getEveningDeliverySavePromptCopy(
+  dateKey: string,
+  now = Date.now(),
+) {
+  if (isPreviousEveningDeliveryDueNow(dateKey, now)) {
+    return "保存すると、いま このアプリで ねこだよりを ひらけます。";
+  }
+
+  return dateKey === getJstDateKey(now)
+    ? "保存すると、きょうの よる8時以降に このアプリをひらくと ねこだよりが とどきます。"
+    : "保存すると、あしたの よる8時以降に このアプリをひらくと ねこだよりが とどきます。";
+}
+
+export function getEveningDeliveryReservationResultCopy(
+  dateKey: string,
+  now = Date.now(),
+): string | null {
+  if (isPreviousEveningDeliveryDueNow(dateKey, now)) {
+    return "つぎの ねこだよりは、いま このアプリで ひらけます。";
+  }
+
+  const currentDateKey = getJstDateKey(now);
+  if (dateKey < currentDateKey) {
+    return null;
+  }
+
+  return dateKey === currentDateKey
+    ? "つぎの ねこだよりは、きょうの よる8時以降に このアプリをひらくと とどきます。"
+    : "つぎの ねこだよりは、あしたの よる8時以降に このアプリをひらくと とどきます。";
+}
+
+function isPreviousEveningDeliveryDueNow(dateKey: string, now: number) {
+  return (
+    dateKey < getJstDateKey(now) &&
+    now >= getJstDeliveryTime(dateKey) &&
+    now < getJstAutoOpenTime(dateKey)
+  );
 }
 
 export function isTodaySleepingCounterVisible(countText: string) {

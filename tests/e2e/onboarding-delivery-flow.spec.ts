@@ -552,6 +552,135 @@ test.describe("onboarding delivery flow", () => {
     expect(keptPhotoIds).toEqual(["delivered-test-choice-first-choice-2"]);
   });
 
+  test("gates double envelope activation and moves focus to the opened heading", async ({
+    page,
+  }) => {
+    await seedArrivedSingleDelivery(page, "2026-08-12T19:30:00+09:00");
+    await page.route("**/rest/v1/product_analytics_events*", async (route) => {
+      await route.fulfill({
+        contentType: "application/json",
+        status: 500,
+        body: JSON.stringify({ error: "keep analytics queued for assertions" }),
+      });
+    });
+    await routeChoiceFirstSupportApis(page);
+
+    await page.goto("/onboarding");
+
+    await expect(
+      page.getByRole("heading", { name: "ねこだよりが とどきました" }),
+    ).toBeAttached();
+    await expect(page.getByTestId("onboarding-next-delivery-copy")).toHaveText(
+      "つぎの ねこだよりは、きょうの よる8時以降に このアプリをひらくと とどきます。",
+    );
+
+    const openButton = page.getByTestId("onboarding-envelope-open");
+    await expect(openButton).toHaveAccessibleName("ねこだよりを ひらく");
+    await expect(openButton).toHaveAccessibleDescription(
+      "つぎの ねこだよりは、きょうの よる8時以降に このアプリをひらくと とどきます。",
+    );
+    await expect(openButton).not.toBeDisabled();
+    await openButton.focus();
+    const wasFocusedBeforeDoubleActivation = await openButton.evaluate(
+      (button) => {
+        if (!(button instanceof HTMLButtonElement)) {
+          throw new Error("Envelope action must be a button");
+        }
+        const wasFocused = document.activeElement === button;
+        button.click();
+        button.click();
+        return wasFocused;
+      },
+    );
+    expect(wasFocusedBeforeDoubleActivation).toBe(true);
+
+    const openedHeading = page.getByRole("heading", {
+      name: "ねこだよりを ひらきました",
+    });
+    await expect(openedHeading).toBeFocused();
+    await expect
+      .poll(() => readQueuedAnalyticsEventCounts(page))
+      .toMatchObject({
+        delivery_reveal_started: 1,
+        envelope_opened: 1,
+        onboarding_delivery_opened: 1,
+      });
+  });
+
+  test("refreshes the relative next-delivery copy after mounted date rollovers", async ({
+    page,
+  }) => {
+    await seedArrivedSingleDelivery(page, "2026-08-12T20:30:00+09:00");
+    await routeChoiceFirstSupportApis(page);
+
+    await page.goto("/onboarding");
+
+    const nextDeliveryCopy = page.getByTestId("onboarding-next-delivery-copy");
+    await expect(nextDeliveryCopy).toHaveText(
+      "つぎの ねこだよりは、あしたの よる8時以降に このアプリをひらくと とどきます。",
+    );
+
+    await page.evaluate(() => {
+      (window as typeof window & { __testNow?: number }).__testNow = Date.parse(
+        "2026-08-13T00:01:00+09:00",
+      );
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect(nextDeliveryCopy).toHaveText(
+      "つぎの ねこだよりは、きょうの よる8時以降に このアプリをひらくと とどきます。",
+    );
+
+    await page.evaluate(() => {
+      (window as typeof window & { __testNow?: number }).__testNow = Date.parse(
+        "2026-08-14T00:01:00+09:00",
+      );
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect(nextDeliveryCopy).toHaveText(
+      "つぎの ねこだよりは、いま このアプリで ひらけます。",
+    );
+
+    await page.evaluate(() => {
+      (window as typeof window & { __testNow?: number }).__testNow = Date.parse(
+        "2026-08-14T05:00:00+09:00",
+      );
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await expect(nextDeliveryCopy).toHaveCount(0);
+  });
+
+  test("removes every onboarding animation for reduced motion", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await seedArrivedSingleDelivery(page, "2026-08-12T20:30:00+09:00");
+    await page.route("**/rest/v1/product_analytics_events*", async (route) => {
+      await route.fulfill({
+        contentType: "application/json",
+        status: 500,
+        body: JSON.stringify({ error: "keep analytics queued for assertions" }),
+      });
+    });
+    await routeChoiceFirstSupportApis(page);
+
+    await page.goto("/onboarding");
+
+    await expect(page.getByTestId("onboarding-next-delivery-copy")).toHaveText(
+      "つぎの ねこだよりは、あしたの よる8時以降に このアプリをひらくと とどきます。",
+    );
+    expect(await readActiveOnboardingMotion(page)).toEqual([]);
+
+    const openButton = page.getByTestId("onboarding-envelope-open");
+    await openButton.focus();
+    await page.keyboard.press("Enter");
+
+    await expect(
+      page.getByRole("heading", { name: "ねこだよりを ひらきました" }),
+    ).toBeFocused();
+    expect(await readActiveOnboardingMotion(page)).toEqual([]);
+  });
+
   test("shows four onboarding cats and saves only the selected one", async ({
     page,
   }) => {
@@ -637,6 +766,15 @@ test.describe("onboarding delivery flow", () => {
       4,
       { timeout: 10_000 },
     );
+    const fourChoiceHeading = page.getByRole("heading", {
+      name: "気になるのは、どの子？",
+    });
+    await expect(fourChoiceHeading).toBeFocused();
+    expect(
+      await page.evaluate(
+        () => document.activeElement?.id ?? document.activeElement?.tagName,
+      ),
+    ).toBe("onboarding-delivered-title");
     expect(exchangeCalls).toBe(1);
     expect(exchangeRequestBody).toMatchObject({
       capability: "onboarding_choice_v1",
@@ -4664,11 +4802,14 @@ async function mockBrowserDate(page: Page, isoDate: string) {
   await page.addInitScript((fixedIso) => {
     const fixedTime = new Date(fixedIso).valueOf();
     const RealDate = Date;
+    const testWindow = window as typeof window & { __testNow?: number };
+    testWindow.__testNow = fixedTime;
+    const readCurrentTime = () => testWindow.__testNow ?? fixedTime;
 
     class MockDate extends RealDate {
       constructor(...args: unknown[]) {
         if (args.length === 0) {
-          super(fixedTime);
+          super(readCurrentTime());
           return;
         }
 
@@ -4691,7 +4832,7 @@ async function mockBrowserDate(page: Page, isoDate: string) {
       }
 
       static now() {
-        return fixedTime;
+        return readCurrentTime();
       }
     }
 
@@ -4699,6 +4840,107 @@ async function mockBrowserDate(page: Page, isoDate: string) {
     // @ts-expect-error Test-only Date replacement in the browser context.
     window.Date = MockDate;
   }, isoDate);
+}
+
+async function seedArrivedSingleDelivery(page: Page, isoDate: string) {
+  const fixedTime = Date.parse(isoDate);
+  const dateKey = isoDate.slice(0, 10);
+  const photoDataUrl = `data:image/png;base64,${testPng.toString("base64")}`;
+
+  await mockBrowserDate(page, isoDate);
+  await page.addInitScript(
+    ({ currentTime, currentDateKey, src }) => {
+      const catId = "onboarding-accessibility-cat";
+      const ownPhoto = {
+        id: "onboarding-accessibility-own-photo",
+        ownerCatId: catId,
+        catId,
+        src,
+        state: "sleeping",
+        visibility: "shared",
+        deliveryStatus: "available",
+        triggerLabel: "ねがお",
+        theme: "sleeping",
+        shared: true,
+        createdAt: currentTime,
+        captureContext: "onboarding",
+      };
+      const deliveredPhoto = {
+        id: "onboarding-accessibility-delivered-photo",
+        sourcePhotoId: "onboarding-accessibility-source-photo",
+        src,
+        title: "",
+        subtitle: "",
+        triggerLabel: "ねがお",
+        theme: "sleeping",
+        deliveredAt: currentTime,
+      };
+
+      window.localStorage.setItem(
+        "neteruneko_onboarding_progress",
+        JSON.stringify({
+          version: 1,
+          anonymousId: "onboarding-accessibility-anonymous",
+          dateKey: currentDateKey,
+          stage: "arrived",
+          source: "direct",
+          submissionId: `onboarding-accessibility:${currentDateKey}`,
+          ownPhoto,
+          selectedPhotoSrc: src,
+          deliveredPhoto,
+          isDeliveredPhotoKept: true,
+          updatedAt: currentTime,
+        }),
+      );
+      window.localStorage.setItem(
+        "nyaruhodo_exchange_own_sleeping_photos",
+        JSON.stringify([ownPhoto]),
+      );
+    },
+    { currentTime: fixedTime, currentDateKey: dateKey, src: photoDataUrl },
+  );
+}
+
+async function readQueuedAnalyticsEventCounts(page: Page) {
+  return page.evaluate(() => {
+    const queue = JSON.parse(
+      window.localStorage.getItem("analytics_event_queue") ?? "[]",
+    ) as Array<{ name?: string }>;
+
+    return queue.reduce<Record<string, number>>((counts, event) => {
+      if (event.name) {
+        counts[event.name] = (counts[event.name] ?? 0) + 1;
+      }
+      return counts;
+    }, {});
+  });
+}
+
+async function readActiveOnboardingMotion(page: Page) {
+  return page.getByTestId("onboarding-layout-container").evaluate((container) =>
+    [container, ...container.querySelectorAll<HTMLElement>("*")].flatMap(
+      (element) => {
+        const style = window.getComputedStyle(element);
+        const hasAnimation = style.animationName
+          .split(",")
+          .some((name) => name.trim() !== "none");
+        const hasTransition = style.transitionDuration
+          .split(",")
+          .some((duration) => Number.parseFloat(duration) > 0);
+
+        return hasAnimation || hasTransition
+          ? [
+              {
+                tag: element.tagName,
+                testId: element.getAttribute("data-testid"),
+                animationName: style.animationName,
+                transitionDuration: style.transitionDuration,
+              },
+            ]
+          : [];
+      },
+    ),
+  );
 }
 
 async function routeStorageDeliveryWithBrokenDisplay(page: Page) {
